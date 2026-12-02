@@ -1,21 +1,34 @@
 //! Float kernels. The matrix-multiply micro-kernel is explicit NEON on aarch64; elsewhere it is
-//! written so LLVM auto-vectorizes it (SIMD128 on wasm, SSE on x86-64).
+//! written so LLVM auto-vectorizes it (SIMD128 on wasm, SSE on x86-64). With the `accelerate` feature on Apple targets,
+//! matrix multiplies go to Accelerate instead (`accelerate.rs`, the same `Packed` / `gemm`).
 
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 use alloc::vec;
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 use alloc::vec::Vec;
+
+#[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+mod accelerate;
+#[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+pub use accelerate::{Packed, gemm};
 
 #[cfg(not(feature = "std"))]
 use crate::compat::F32Ext;
 
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 // Micro-kernel tile: MR rows x NR columns of accumulators. aarch64 has 32 vector registers
 // (4x16 = 16 accumulators); wasm SIMD / x86-64 SSE have 16 (2x16 = 8). Measured, see README.
 const NR: usize = 16; // output columns per panel
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 #[cfg(target_arch = "aarch64")]
 const MR: usize = 4; // output rows per micro-kernel call
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 #[cfg(not(target_arch = "aarch64"))]
 const MR: usize = 2;
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 const MB: usize = 64; // rows per cache block
 
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 /// Right-hand matrix packed into panels of NR output columns, k-major inside a panel, so the
 /// micro-kernel reads NR contiguous weights per k step (outer-product form, no reductions).
 pub struct Packed {
@@ -24,6 +37,7 @@ pub struct Packed {
     data: Vec<f32>, // ceil(n / NR) panels x k x NR, zero-padded
 }
 
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 impl Packed {
     /// From b (n x k): row j holds the weights of output column j (PyTorch Linear layout).
     pub fn from_rows(b: &[f32], n: usize, k: usize) -> Packed {
@@ -53,6 +67,7 @@ impl Packed {
     }
 }
 
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 /// out (m x n) = a (m x k) * B (+ bias per column).
 pub fn gemm(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f32> {
     let (n, k) = (b.n, b.k);
@@ -75,6 +90,7 @@ pub fn gemm(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f32> {
     out
 }
 
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
     let (n, k) = (b.n, b.k);
     let m = a.len() / k;
@@ -111,6 +127,7 @@ fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
 }
 
 /// out = init + rows(a) x panel, for R rows of `a` (each k long) and one panel of NR columns.
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 #[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
@@ -128,6 +145,7 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
 }
 
 /// NEON version: R x 16 accumulators in q registers, fused multiply-add (fmla by element).
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 #[allow(unsafe_code)]
@@ -161,6 +179,7 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
     }
 }
 
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 #[cfg(all(feature = "threads", not(target_arch = "wasm32")))]
 fn threads_for(work: usize) -> usize {
     use std::sync::OnceLock;
@@ -237,4 +256,62 @@ pub fn softmax(x: &mut [f32]) {
     }
     let inv = 1.0 / s.iter().sum::<f32>();
     x.iter_mut().for_each(|v| *v *= inv);
+}
+
+#[cfg(test)]
+mod gemm_tests {
+    use super::*;
+
+    /// out[i][j] = bias[j] + sum_p a[i][p] * w(j, p), in f64.
+    fn reference(a: &[f32], m: usize, k: usize, n: usize, w: impl Fn(usize, usize) -> f32, bias: Option<&[f32]>) -> Vec<f64> {
+        let mut out = vec![0f64; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let s: f64 = (0..k).map(|p| a[i * k + p] as f64 * w(j, p) as f64).sum();
+                out[i * n + j] = s + bias.map_or(0.0, |b| b[j] as f64);
+            }
+        }
+        out
+    }
+
+    fn values(n: usize, seed: usize) -> Vec<f32> {
+        (0..n).map(|i| (((i * 7919 + seed * 104_729) % 2003) as f32 - 1001.0) / 1001.0).collect()
+    }
+
+    fn close(got: &[f32], want: &[f64], k: usize) {
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want) {
+            // f32 sums of k products of values in [-1, 1]
+            assert!((*g as f64 - w).abs() <= 1e-6 * k as f64 + 1e-6, "{g} vs {w}");
+        }
+    }
+
+    /// Every shape class a pass uses: one row (the head), fewer rows than a micro-tile, columns not a multiple of the
+    /// panel width, k from 1 up; both weight layouts, with and without bias.
+    #[test]
+    fn gemm_matches_the_reference() {
+        for &(m, k, n) in &[(1, 384, 60), (3, 5, 7), (4, 16, 16), (37, 64, 50), (130, 1, 17), (65, 384, 384), (250, 64, 250)] {
+            let a = values(m * k, 1);
+            let rows = values(n * k, 2); // n x k
+            let cols = values(k * n, 3); // k x n
+            let bias = values(n, 4);
+            for b in [None, Some(&bias[..])] {
+                let want = reference(&a, m, k, n, |j, p| rows[j * k + p], b);
+                close(&gemm(&a, m, &Packed::from_rows(&rows, n, k), b), &want, k);
+                let want = reference(&a, m, k, n, |j, p| cols[p * n + j], b);
+                close(&gemm(&a, m, &Packed::from_cols(&cols, k, n), b), &want, k);
+            }
+        }
+    }
+
+    /// A longer `a` than m rows (callers pass whole buffers): only the first m rows count.
+    #[test]
+    fn gemm_reads_only_m_rows() {
+        let (m, k, n) = (2, 8, 3);
+        let mut a = values(m * k, 5);
+        let rows = values(n * k, 6);
+        let want = gemm(&a, m, &Packed::from_rows(&rows, n, k), None);
+        a.extend(values(4 * k, 7));
+        assert_eq!(gemm(&a, m, &Packed::from_rows(&rows, n, k), None), want);
+    }
 }

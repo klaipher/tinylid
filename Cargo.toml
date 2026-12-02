@@ -19,6 +19,10 @@ threads = ["std"]
 c-api = []
 # WebAssembly exports (same functions plus tinylid_alloc / tinylid_dealloc for the JS host).
 wasm = []
+# Apple targets only (ignored elsewhere): matrix multiplies on Accelerate's cblas_sgemm, which runs on the CPU's
+# matrix unit (AMX, SME) instead of the NEON kernel: ~15x faster per multiply, ~4x per pass, single-threaded. The host
+# links Accelerate.framework. Results agree with the NEON kernel to float rounding, not bit for bit.
+accelerate = []
 
 [dependencies]
 
