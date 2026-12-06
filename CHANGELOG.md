@@ -7,6 +7,19 @@ dkaraush/tinylid dc720ee (Telegram-iOS 13.5's pin). How we differ from upstream:
 Newest first. Fork-only commits; entries for new work go on top under `## Unreleased`, then move under their date and
 head commit when the app repositories pin them. Commits that change only these two records files get no entry.
 
+## Unreleased
+
+Source: branch `nanogram` on upstream 5fea3f0 (Telegram-Android 13.4.4's pin), merged with a merge commit (no rebase),
+with the records commit on top. Not pinned by an app yet (owner decision 2026-12-07: tinylid follows upstream on iOS, Mac
+and Android together with tinyasr version 7).
+
+- Merge of upstream 5fea3f0 "neon kernels for arm 32-bit arch" (2026-12): ARMv7 NEON micro-kernel (inline asm, 2x16
+  accumulators) for 32-bit ARM on Android and Linux; no change on other targets. One merge conflict, in `src/kernels.rs`:
+  our Accelerate gate and upstream's new `cfg` on the portable `kernel` both stay (the portable kernel is compiled off
+  when `accelerate` is on for Apple, and when aarch64 or ARMv7 Android/Linux has its own). Checked on the host (rustc
+  1.100.0): `cargo check --features c-api,std` with and without `accelerate`, and `cargo test --lib` with `accelerate`
+  (5 passed). The ARMv7 path was not built here (no target toolchain).
+
 ## 2026-12-02 - 3e258cf
 
 Source: branch `nanogram` @ 3e258cf on upstream dc720ee, with the records commit that adds this file on top. Pinned by

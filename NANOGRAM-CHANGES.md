@@ -2,8 +2,8 @@
 
 Upstream: https://github.com/dkaraush/tinylid. Base: dc720ee ("tinylid update for more languages", 2026-11-23), the
 commit Telegram-iOS 13.5 pins (59 languages and `other`, `tinylid_restrict`). Ours: branch `nanogram`, one code commit
-over the base (3 files, +171/-1, checked 2026-12-03 with `git diff dc720ee..nanogram --stat`, these two records files
-left out). Upstream has moved on (5fea3f0, 32-bit ARM kernels; not taken). The fork's `main` follows upstream's and
+over the base (3 files, +171/-1 before the 5fea3f0 merge, checked 2026-12-03 with `git diff dc720ee..nanogram --stat`, these two records files
+left out), merged with upstream 5fea3f0 (32-bit ARM NEON kernels, Telegram-Android 13.4.4's pin; taken 2026-12-07). The fork's `main` follows upstream's and
 carries none of our code. History: [CHANGELOG.md](CHANGELOG.md). Format: `docs/fork-records.md` in klaipher/nanogram.
 Consumer: Nanogram iOS (`third-party/tinylid/tinylid`, built by its `third-party/tinylid/BUILD`); macOS and Android
 adopt it with their own upstream syncs. Manifest: `shared-libraries.json` in klaipher/nanogram-deps (`kind: fork`,
