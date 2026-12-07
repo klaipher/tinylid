@@ -1,7 +1,7 @@
 # tinylid (Nanogram fork) changelog
 
 Branch `nanogram`, the tinylid Nanogram builds (iOS; macOS and Android adopt it with their own upstream syncs). Base:
-dkaraush/tinylid dc720ee (Telegram-iOS 13.5's pin). How we differ from upstream:
+dkaraush/tinylid 5fea3f0 (Telegram-Android 13.4.4's pin; dc720ee, Telegram-iOS 13.5's pin, before 2026-12-07). How we differ from upstream:
 [NANOGRAM-CHANGES.md](NANOGRAM-CHANGES.md).
 
 Newest first. Fork-only commits; entries for new work go on top under `## Unreleased`, then move under their date and
@@ -10,7 +10,7 @@ head commit when the app repositories pin them. Commits that change only these t
 ## Unreleased
 
 Source: branch `nanogram` on upstream 5fea3f0 (Telegram-Android 13.4.4's pin), merged with a merge commit (no rebase),
-with the records commit on top. Not pinned by an app yet (owner decision 2026-12-07: tinylid follows upstream on iOS, Mac
+with the records in the same merge commit. Not pinned by an app yet (owner decision 2026-12-07: tinylid follows upstream on iOS, Mac
 and Android together with tinyasr version 7).
 
 - Merge of upstream 5fea3f0 "neon kernels for arm 32-bit arch" (2026-12): ARMv7 NEON micro-kernel (inline asm, 2x16
