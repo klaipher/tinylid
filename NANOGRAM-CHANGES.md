@@ -5,8 +5,9 @@ Telegram-Android 13.4.4 pins; dc720ee, "tinylid update for more languages", 2026
 2026-12-07; 59 languages and `other`, `tinylid_restrict`). Ours: branch `nanogram`, one code commit over the base
 (3 files, +171/-1, checked 2026-12-07 with `git diff 5fea3f0..nanogram --stat`, these two records files left out). The
 fork's `main` follows upstream's and carries none of our code. History: [CHANGELOG.md](CHANGELOG.md). Format:
-`docs/fork-records.md` in klaipher/nanogram. Consumer: Nanogram iOS (`third-party/tinylid/tinylid`, built by its
-`third-party/tinylid/BUILD`); macOS and Android adopt it with their own upstream syncs. Manifest:
+`docs/fork-records.md` in klaipher/nanogram. Consumers: iOS `third-party/tinylid/tinylid` (built by its
+`third-party/tinylid/BUILD`); macOS through the iOS core (`scripts/build-on-device-speech.sh`); Android
+`TMessagesProj/jni/tinylid` (`prebuild/build_rust_bundle.sh`). Manifest:
 `shared-libraries.json` in klaipher/nanogram-deps (`kind: fork`, branch `nanogram`).
 
 ### Accelerate for the matrix multiplies (cargo feature `accelerate`)
@@ -21,11 +22,11 @@ fork's `main` follows upstream's and carries none of our code. History: [CHANGEL
 - Where: 3e258cf (2026-12-02): `Cargo.toml` (`[features] accelerate = []`), `src/kernels.rs`,
   `src/kernels/accelerate.rs`.
 - Upstream: yes (could be sent as is; off by default).
-- Sync: results agree with the NEON kernel to float rounding, not bit for bit (max |dp| 2.4e-7 over the
-  probabilities of 8 clips, the same top language everywhere). Tests: `cargo test --release --lib` with and without
-  `--features accelerate` (`kernels::gemm_tests`: gemm against an f64 reference, both weight layouts, with and without
-  bias, only the first m rows read); 5 passed at 3e258cf with rustc 1.99.1. When Telegram-iOS moves its pin, merge the
-  new upstream commit INTO `nanogram`, never rebase (`check_shared.py` in klaipher/nanogram-deps checks the app's pin
-  is on `origin/nanogram`). In klaipher/nanogram, `third-party/tinylid/BUILD` lists the feature in `crate_features`
-  and links Accelerate.framework, and the engine's host suite (`ChatInputDictationEngineTests`) runs the real model on
-  it.
+- Sync: results agree with the NEON kernel to float rounding, not bit for bit (max |dp| 2.4e-7 over the probabilities of
+  8 clips, the same top language everywhere). Tests: `cargo test --release --lib` with and without `--features
+  accelerate` (`kernels::gemm_tests`: gemm against an f64 reference, both weight layouts, with and without bias, only
+  the first m rows read); 5 passed at 3e258cf with rustc 1.99.1. When a released Telegram app (iOS, Mac or Android)
+  moves its pin past the base, merge it INTO `nanogram`, never rebase (`check_shared.py` in klaipher/nanogram-deps
+  checks the app's pin is on `origin/nanogram`). In klaipher/nanogram, `third-party/tinylid/BUILD` lists the feature in
+  `crate_features` and links Accelerate.framework, and the engine's host suite (`ChatInputDictationEngineTests`) runs
+  the real model on it.
