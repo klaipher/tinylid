@@ -30,3 +30,9 @@ fork's `main` follows upstream's and carries none of our code. History: [CHANGEL
   checks the app's pin is on `origin/nanogram`). In klaipher/nanogram, `third-party/tinylid/BUILD` lists the feature in
   `crate_features` and links Accelerate.framework, and the engine's host suite (`ChatInputDictationEngineTests`) runs
   the real model on it.
+
+### Host classifier (`tinylid_predict_with`)
+- What: the log-mel is offered to a host classifier first (a callback); when it refuses, tinylid classifies on the CPU.
+  Telegram for macOS 13.5.0's patch, taken as a commit.
+- Where: `include/tinylid.h`, `src/ffi.rs`, `src/lib.rs`.
+- Upstream: yes, as is. Sync: no patched copy in the app repositories; the apps pin this branch.

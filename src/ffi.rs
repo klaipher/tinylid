@@ -79,6 +79,58 @@ pub unsafe extern "C" fn tinylid_predict(
     0
 }
 
+/// The host's classifier for `tinylid_predict_with`: 0 when it wrote the probabilities, else tinylid classifies.
+pub type HostClassify = unsafe extern "C" fn(
+    ctx: *mut core::ffi::c_void,
+    mel: *const f32,
+    frames: usize,
+    n_mels: usize,
+    valid: usize,
+    probs_out: *mut f32,
+    n_langs: usize,
+) -> i32;
+
+struct CHost {
+    classify: HostClassify,
+    ctx: *mut core::ffi::c_void,
+}
+
+impl crate::HostClassifier for CHost {
+    fn classify(&mut self, mel: &[f32], frames: usize, n_mels: usize, valid: usize, probs: &mut [f32]) -> bool {
+        unsafe { (self.classify)(self.ctx, mel.as_ptr(), frames, n_mels, valid, probs.as_mut_ptr(), probs.len()) == 0 }
+    }
+}
+
+/// As `tinylid_predict`, but once the log-mel is computed `classify` (when not NULL) is given it first, with `ctx`;
+/// a non-zero answer has tinylid classify the same log-mel on the CPU.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinylid_predict_with(
+    h: *const Handle,
+    audio: *const f32,
+    n: usize,
+    sample_rate: u32,
+    exact: i32,
+    classify: Option<HostClassify>,
+    ctx: *mut core::ffi::c_void,
+    probs_out: *mut f32,
+) -> i32 {
+    let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
+    if audio.is_null() || probs_out.is_null() || !(sample_rate == crate::SAMPLE_RATE || crate::RATES.contains(&sample_rate)) {
+        return -1;
+    }
+    let audio = unsafe { core::slice::from_raw_parts(audio, n) };
+    let mode = if exact != 0 { Mode::Exact } else { Mode::Fast };
+    let probs = match classify {
+        Some(classify) => {
+            let mut host = CHost { classify, ctx };
+            h.model.predict_resampled_with(audio, sample_rate, mode, Some(&mut host))
+        }
+        None => h.model.predict_resampled(audio, sample_rate, mode),
+    };
+    unsafe { core::slice::from_raw_parts_mut(probs_out, probs.len()) }.copy_from_slice(&probs);
+    0
+}
+
 /// `probs` (num_languages values from tinylid_predict) limited to the comma-separated codes in `langs`, as
 /// `Model::restrict`: a language outside the list gives its probability to its most likely listed close language
 /// (else to `other`). `out` holds num_languages values; `out` may equal `probs`. NULL or empty `langs`: a copy.

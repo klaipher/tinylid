@@ -55,6 +55,13 @@ pub enum Mode {
     Exact,
 }
 
+/// A classifier on the host (the app's GPU) for `Model::predict_with`: given the log-mel (frames x n_mels, row-major),
+/// the frames, the mel bins and the encoder frames pooling reads (`valid`), it writes every class's probability into
+/// `probs` and answers true, or answers false for tinylid to classify on the CPU.
+pub trait HostClassifier {
+    fn classify(&mut self, mel: &[f32], frames: usize, n_mels: usize, valid: usize, probs: &mut [f32]) -> bool;
+}
+
 struct Layer {
     ln1: (Vec<f32>, Vec<f32>),
     q: Packed,
@@ -265,6 +272,13 @@ impl Model {
 
     /// Language probabilities for mono 16 kHz audio in [-1, 1]. Only the first 30 s are used.
     pub fn predict(&self, audio: &[f32], mode: Mode) -> Vec<f32> {
+        self.predict_with(audio, mode, None)
+    }
+
+    /// `predict`, with the classification offered to `host` first (the app's GPU): it gets this log-mel (frames x
+    /// n_mels, row-major), the frames, the mel bins and the encoder frames pooling reads; when it answers false,
+    /// tinylid classifies the same log-mel here.
+    pub fn predict_with(&self, audio: &[f32], mode: Mode, host: Option<&mut dyn HostClassifier>) -> Vec<f32> {
         let n = audio.len().min(MAX_SAMPLES);
         // Whole encoder frames (2 mel hops = 20 ms); at least one.
         let padded = match mode {
@@ -275,15 +289,26 @@ impl Model {
         x[..n].copy_from_slice(&audio[..n]);
         let mel = self.log_mel(&x);
         let valid = (n / (2 * HOP)).clamp(1, padded / (2 * HOP));
+        if let Some(host) = host {
+            let mut probs = vec![0.0; self.langs.len()];
+            if host.classify(&mel, padded / HOP, self.n_mels, valid, &mut probs) {
+                return probs;
+            }
+        }
         self.classify(&mel, padded / HOP, valid)
     }
 
     /// Like `predict` for audio at any sample rate in [`RATES`] (resampled to 16 kHz first); empty for another rate.
     pub fn predict_resampled(&self, audio: &[f32], sample_rate: u32, mode: Mode) -> Vec<f32> {
+        self.predict_resampled_with(audio, sample_rate, mode, None)
+    }
+
+    /// `predict_resampled`, with the classification offered to `host` first (`predict_with`).
+    pub fn predict_resampled_with(&self, audio: &[f32], sample_rate: u32, mode: Mode, host: Option<&mut dyn HostClassifier>) -> Vec<f32> {
         if sample_rate == SAMPLE_RATE {
-            self.predict(audio, mode)
+            self.predict_with(audio, mode, host)
         } else if RATES.contains(&sample_rate) {
-            self.predict(&resample(first_30s(audio, sample_rate), sample_rate, SAMPLE_RATE), mode)
+            self.predict_with(&resample(first_30s(audio, sample_rate), sample_rate, SAMPLE_RATE), mode, host)
         } else {
             Vec::new()
         }

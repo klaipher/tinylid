@@ -30,6 +30,16 @@ const char *tinylid_language(const TinylidModel *m, uint32_t i);
 int32_t tinylid_predict(const TinylidModel *m, const float *audio, size_t n, uint32_t sample_rate,
                         int32_t exact, float *probs_out);
 
+/* As tinylid_predict, but once the log-mel is computed, classify (when not NULL) is called with it first: mel is
+   frames x n_mels floats (row-major), valid the encoder frames pooling reads, probs_out n_langs floats to fill.
+   It returns 0 when it wrote the probabilities; anything else has tinylid classify the same log-mel on the CPU.
+   For a host classifier (the app's GPU). Returns 0, or -1 as tinylid_predict. */
+int32_t tinylid_predict_with(const TinylidModel *m, const float *audio, size_t n, uint32_t sample_rate,
+                             int32_t exact,
+                             int32_t (*classify)(void *ctx, const float *mel, size_t frames, size_t n_mels,
+                                                 size_t valid, float *probs_out, size_t n_langs),
+                             void *ctx, float *probs_out);
+
 /* Limits probabilities from tinylid_predict to the languages the host can use: langs is a comma-separated
    list of codes ("ru,en"; a subtag such as "uz-Cyrl" counts as its base "uz"). A language outside the list gives
    its probability to its most likely listed close language (Ukrainian speech with only "ru" listed counts as

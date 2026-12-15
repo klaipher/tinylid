@@ -6,6 +6,14 @@ the iOS core (`scripts/build-on-device-speech.sh`); Android `TMessagesProj/jni/t
 13.5's pin, before 2026-12-07). How we differ from upstream: [NANOGRAM-CHANGES.md](NANOGRAM-CHANGES.md).
 
 Newest first. Fork-only commits; entries for new work go on top under `## Unreleased`, then move under their date and
+
+Source: branch `nanogram` (r1215/core237): the one tinylid patch of Telegram for macOS 13.5.0
+(`scripts/telegram-ios-macos.patch`, applied there at build time) taken here as a code commit, so no app patches a copy
+of the crate. Not pinned by an app yet.
+
+- `tinylid_predict_with` / `Model::predict_with` / `HostClassifier`: the log-mel tinylid computes is offered to a host
+  classifier first (the app's GPU); a refusal classifies it on the CPU. `predict` and `tinylid_predict` are unchanged.
+  Applied onto 5fea3f0 without changes. Not compiled or run here.
 head commit when the app repositories pin them. Commits that change only these two records files get no entry.
 
 ## Unreleased
