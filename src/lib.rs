@@ -34,7 +34,7 @@ use core::f64::consts::PI;
 
 #[cfg(not(feature = "std"))]
 use compat::{F32Ext, F64Ext};
-use kernels::{Packed, gelu, gemm, layer_norm, softmax};
+use kernels::{Packed, gelu_inplace, gemm, layer_norm_inplace, ln, softmax_inplace};
 
 /// Sample rate `predict` expects.
 
@@ -376,8 +376,10 @@ impl Model {
         let mut mel = gemm(&power, frames, &self.mel_filters, None);
         let mut max = f32::MIN;
         for v in mel.iter_mut() {
-            *v = v.max(1e-10).log10();
-            max = max.max(*v);
+            *v = ln(v.max(1e-10)) * core::f32::consts::LOG10_E;
+            if *v > max {
+                max = *v;
+            }
         }
         for v in mel.iter_mut() {
             *v = (v.max(max - 8.0) + 4.0) / 4.0;
@@ -390,32 +392,33 @@ impl Model {
         // conv1 (k=3, pad 1) + GELU, as a matmul over [mel channel][tap] columns
         let col = im2col(mel, frames, self.n_mels, frames, 1);
         let mut h = gemm(&col, frames, &self.conv1, Some(&self.conv1_b));
-        h.iter_mut().for_each(|v| *v = gelu(*v));
+        gelu_inplace(&mut h);
         // conv2 (k=3, stride 2, pad 1) + GELU + positions
         let t = frames / 2;
         let col = im2col(&h, frames, d, t, 2);
         let mut x = gemm(&col, t, &self.conv2, Some(&self.conv2_b));
+        gelu_inplace(&mut x);
         for (v, p) in x.iter_mut().zip(&self.pos) {
-            *v = gelu(*v) + p;
+            *v += p;
         }
         for (i, layer) in self.layers.iter().enumerate() {
             // pooling reads only the first `valid` frames: the last layer computes just those rows
             let rows = if i + 1 == self.layers.len() { valid } else { t };
             x = self.layer(&x, t, rows, layer);
         }
-        layer_norm(&mut x, d, &self.ln_out.0, &self.ln_out.1);
+        layer_norm_inplace(&mut x, d, &self.ln_out.0, &self.ln_out.1);
 
         // attention pooling over the frames that saw real audio
         let mut score: Vec<f32> =
             x.chunks_exact(d).take(valid).map(|r| kernels::dot(r, &self.pool) + self.pool_b[0]).collect();
-        softmax(&mut score);
+        softmax_inplace(&mut score);
         let mut pooled = vec![0.0; d];
         for (r, w) in x.chunks_exact(d).zip(&score) {
             pooled.iter_mut().zip(r).for_each(|(p, v)| *p += w * v);
         }
-        layer_norm(&mut pooled, d, &self.norm.0, &self.norm.1);
+        layer_norm_inplace(&mut pooled, d, &self.norm.0, &self.norm.1);
         let mut probs = gemm(&pooled, 1, &self.head, Some(&self.head_b));
-        softmax(&mut probs);
+        softmax_inplace(&mut probs);
         probs
     }
 
@@ -425,7 +428,7 @@ impl Model {
         let (d, heads) = (self.d, self.heads);
         let dh = d / heads;
         let mut h = x.to_vec();
-        layer_norm(&mut h, d, &l.ln1.0, &l.ln1.1);
+        layer_norm_inplace(&mut h, d, &l.ln1.0, &l.ln1.1);
         let mut q = gemm(&h, rows, &l.q, Some(&l.q_b));
         let scale = 1.0 / (dh as f32).sqrt();
         q.iter_mut().for_each(|v| *v *= scale);
@@ -444,7 +447,7 @@ impl Model {
                 qh[i * dh..(i + 1) * dh].copy_from_slice(&q[i * d..][cols.clone()]);
             }
             let mut att = gemm(&qh, rows, &Packed::from_rows(&kh, t, dh), None);
-            att.chunks_exact_mut(t).for_each(softmax);
+            att.chunks_exact_mut(t).for_each(softmax_inplace);
             let out = gemm(&att, rows, &Packed::from_cols(&vh, t, dh), None);
             for i in 0..rows {
                 ctx[i * d..][cols.clone()].copy_from_slice(&out[i * dh..(i + 1) * dh]);
@@ -455,9 +458,9 @@ impl Model {
         x.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
 
         let mut h = x.clone();
-        layer_norm(&mut h, d, &l.ln2.0, &l.ln2.1);
+        layer_norm_inplace(&mut h, d, &l.ln2.0, &l.ln2.1);
         let mut f = gemm(&h, rows, &l.fc1, Some(&l.fc1_b));
-        f.iter_mut().for_each(|v| *v = gelu(*v));
+        gelu_inplace(&mut f);
         let o = gemm(&f, rows, &l.fc2, Some(&l.fc2_b));
         x.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
         x
