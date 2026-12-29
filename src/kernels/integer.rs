@@ -55,6 +55,57 @@ impl Rows {
     }
 }
 
+/// f32 values quantized to int8 to be the right-hand side of a product (the keys and values of attention).
+pub struct Int8 {
+    kernel: Kernel,
+    n: usize,
+    k: usize,
+    w: Vec<u8>,
+    s: Vec<f32>,
+}
+
+impl Int8 {
+    pub const GROUP: usize = 64;
+
+    /// Whether an attention head with `rows` rows of q gains from int8: the plain NEON kernel has no int8 form, and with
+    /// fewer rows it saves no more than 3 % of a pass.
+    pub fn pays(kernel: Kernel, rows: usize, dh: usize) -> bool {
+        matches!(kernel, Kernel::Dot | Kernel::Mmla) && dh % Self::GROUP == 0 && rows >= 128
+    }
+
+    /// `fill(j, c, x)` puts weights c.. of output j into the zeros of x; n is a multiple of 8, k of `GROUP`.
+    pub fn new(kernel: Kernel, n: usize, k: usize, fill: impl Fn(usize, usize, &mut [f32; Self::GROUP])) -> Int8 {
+        assert!(n % 8 == 0 && k % Self::GROUP == 0);
+        let (mut w, mut s) = (vec![0u8; n * k], vec![0f32; n * (k / Self::GROUP)]);
+        // a panel of 8 outputs, a group: 64 values of each
+        for (b, (w, s)) in w.chunks_exact_mut(8 * Self::GROUP).zip(s.chunks_exact_mut(8)).enumerate() {
+            let (jp, c) = (b / (k / Self::GROUP), b % (k / Self::GROUP));
+            for (o, s) in s.iter_mut().enumerate() {
+                let mut x = [0f32; Self::GROUP];
+                fill(jp * 8 + o, c * Self::GROUP, &mut x);
+                let max = absmax(&x);
+                let inv = if max > 0.0 { 127.0 / max } else { 0.0 };
+                *s = max / 127.0;
+                for (x, w) in x.as_chunks::<16>().0.iter().zip(w.chunks_exact_mut(128)) {
+                    let v = quantize16(x, inv).map(|v| v as u8);
+                    if kernel == Kernel::Mmla {
+                        w[o * 8..][..8].copy_from_slice(&v[..8]);
+                        w[64 + o * 8..][..8].copy_from_slice(&v[8..]);
+                    } else {
+                        w.chunks_exact_mut(32).zip(v.chunks_exact(4)).for_each(|(w, v)| w[o * 4..][..4].copy_from_slice(v));
+                    }
+                }
+            }
+        }
+        Int8 { kernel, n, k, w, s }
+    }
+
+    /// out (m x n) = a (m x k) * W^T.
+    pub fn gemm(&self, a: &[f32], m: usize) -> Vec<f32> {
+        gemm::<false>(self.kernel, a, m, Weights { n: self.n, k: self.k, group: Self::GROUP, w: &self.w, s: &self.s }, None)
+    }
+}
+
 const MB: usize = 32; // rows per cache block
 
 /// out (m x n) = a (m x k) * W^T (+ bias).

@@ -223,18 +223,43 @@ mod gemm_tests {
         assert!(Int4::new(&[part(48)]).is_some());
     }
 
+    /// int8 on both sides, as in attention: every kernel that has it, any number of rows.
+    #[cfg(all(target_arch = "aarch64", not(all(feature = "accelerate", target_vendor = "apple"))))]
+    #[test]
+    fn int8_matches_the_reference() {
+        const G: usize = integer::Int8::GROUP;
+        for &(m, k, n) in &[(1, G, 8), (2, 2 * G, 64), (7, G, 152), (33, 3 * G, 64)] {
+            let (a, w) = (values(m * k, 1), values(n * k, 2));
+            let max = |j: usize, p: usize| w[j * k + p / G * G..][..G].iter().fold(0f32, |m, v| m.max(v.abs()));
+            let code = |j: usize, p: usize| (w[j * k + p] * (127.0 / max(j, p))).round();
+            let want = quantized(&a, m, k, G, n, |j, p| code(j, p) * (max(j, p) / 127.0), |j, p| max(j, p) / 127.0, None);
+            for kernel in Kernel::ALL.into_iter().filter(|k| k.runs_here() && integer::Int8::pays(*k, 128, G)) {
+                let w = integer::Int8::new(kernel, n, k, |j, c, x| x.copy_from_slice(&w[j * k + c..][..G]));
+                assert!(w.gemm(&a, m) == want, "{kernel:?} {m}x{k}x{n}");
+            }
+        }
+    }
+
     /// softmax(Q K^T) V of one head out of rows that hold several, all frames and the first ones only.
     #[test]
     fn attention_matches_the_reference() {
         let dh = 64;
-        for &(t, rows, heads) in &[(1, 1, 2), (37, 37, 2), (150, 150, 6), (150, 131, 2), (128, 9, 1)] {
+        for &(t, rows, heads) in &[(1, 1, 2), (37, 37, 2), (150, 150, 6), (150, 131, 2), (128, 9, 1), (300, 260, 1)] {
             let d = heads * dh;
             let qkv = values(t * 3 * d, 8);
+            let head = |hd: usize| [hd * dh, d + hd * dh, 2 * d + hd * dh];
+            let mut results = Vec::new(); // each with its tolerance
             let mut out = vec![f32::NAN; rows * d];
-            for hd in 0..heads {
-                let c = hd * dh;
-                attend(&qkv, 3 * d, [c, d + c, 2 * d + c], t, rows, dh, &mut out, d, c, &mut Scratch::default());
+            (0..heads).for_each(|hd| attend(&qkv, 3 * d, head(hd), t, rows, dh, &mut out, d, hd * dh, &mut Scratch::default()));
+            results.push((out, 2e-2));
+            #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
+            for kernel in Kernel::ALL.into_iter().filter(|k| k.runs_here()) {
+                let mut out = vec![f32::NAN; rows * d];
+                (0..heads).for_each(|hd| int4::attend_for_kernel(kernel, &qkv, 3 * d, head(hd), t, rows, dh, &mut out, d, hd * dh));
+                results.push((out, if kernel == Kernel::Float { 2e-4 } else { 2e-2 }));
             }
+            #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+            results.iter_mut().for_each(|r| r.1 = 2e-4);
             for r in 0..rows {
                 for hd in 0..heads {
                     let row = |i: usize, part: usize| &qkv[i * 3 * d + part * d + hd * dh..][..dh];
@@ -242,8 +267,10 @@ mod gemm_tests {
                     let sum: f64 = e.iter().sum();
                     for c in 0..dh {
                         let want: f64 = (0..t).map(|i| e[i] / sum * row(i, 2)[c] as f64).sum();
-                        let got = out[r * d + hd * dh + c] as f64;
-                        assert!((got - want).abs() < 2e-4, "t{t} row {r} head {hd} [{c}]: {got} vs {want}");
+                        for (out, tolerance) in &results {
+                            let got = out[r * d + hd * dh + c] as f64;
+                            assert!((got - want).abs() < *tolerance, "t{t} row {r} head {hd} [{c}]: {got} vs {want}");
+                        }
                     }
                 }
             }

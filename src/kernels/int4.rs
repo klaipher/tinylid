@@ -3,7 +3,7 @@
 
 use super::float::{NR, Packed, Panels, gemm};
 #[cfg(target_arch = "aarch64")]
-use super::integer::{self, Weights};
+use super::integer::{self, Int8, Weights};
 use super::{Codes, part_of, softmax_inplace};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -193,17 +193,45 @@ fn widen8(w: &[u8], s: &[f32], g: usize, out: &mut [f32], c0: usize) {
     }
 }
 
+/// Rows of attention weights computed at a time, so they stay in the cache from one step to the next.
+const ATT_ROWS: usize = 256;
+
 /// One attention head: out[r] = softmax(q[r] K^T) V for the first `rows` of the t frames. `qkv` has a row every
 /// `stride` values with the head's q, k and v (`dh` values each) at the columns `at`; the result goes to columns
 /// `at_out`.. of the rows of `out`, `stride_out` apart.
 #[allow(clippy::too_many_arguments)]
 pub fn attend(qkv: &[f32], stride: usize, at: [usize; 3], t: usize, rows: usize, dh: usize, out: &mut [f32], stride_out: usize, at_out: usize, _: &mut Scratch) {
+    attend_for_kernel(Kernel::best(), qkv, stride, at, t, rows, dh, out, stride_out, at_out);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn attend_for_kernel(kernel: Kernel, qkv: &[f32], stride: usize, at: [usize; 3], t: usize, rows: usize, dh: usize, out: &mut [f32], stride_out: usize, at_out: usize) {
     let mut q = Vec::with_capacity(rows * dh);
     qkv.chunks_exact(stride).take(rows).for_each(|r| q.extend_from_slice(&r[at[0]..at[0] + dh]));
-    let mut att = gemm(&q, rows, &Packed::from_strided_rows(&qkv[at[1]..], t, dh, stride), None);
-    att.chunks_exact_mut(t).for_each(softmax_inplace);
-    let sum = gemm(&att, rows, &Packed::from_strided_cols(&qkv[at[2]..], t, dh, stride), None);
-    for (o, s) in out.chunks_exact_mut(stride_out).zip(sum.chunks_exact(dh)) {
-        o[at_out..at_out + dh].copy_from_slice(s);
+    let (k, v) = (&qkv[at[1]..], &qkv[at[2]..]);
+    // scores(q, m) gives m rows of `width` >= t values, sums(weights, m) takes them
+    let mut go = |width: usize, scores: &dyn Fn(&[f32], usize) -> Vec<f32>, sums: &dyn Fn(&[f32], usize) -> Vec<f32>| {
+        for (q, out) in q.chunks(ATT_ROWS * dh).zip(out.chunks_mut(ATT_ROWS * stride_out)) {
+            let m = q.len() / dh;
+            let mut att = scores(q, m);
+            for a in att.chunks_exact_mut(width) {
+                softmax_inplace(&mut a[..t]);
+                a[t..].fill(0.0);
+            }
+            for (o, s) in out.chunks_mut(stride_out).zip(sums(&att, m).chunks_exact(dh)) {
+                o[at_out..at_out + dh].copy_from_slice(s);
+            }
+        }
+    };
+    #[cfg(target_arch = "aarch64")]
+    if Int8::pays(kernel, rows, dh) {
+        let width = t.next_multiple_of(Int8::GROUP);
+        let k = Int8::new(kernel, width, dh, |j, c, x| if j < t { x.copy_from_slice(&k[j * stride + c..][..Int8::GROUP]) });
+        let v = Int8::new(kernel, dh, width, |j, c, x| x.iter_mut().zip(c..t).for_each(|(x, t)| *x = v[t * stride + j]));
+        return go(width, &|q, m| k.gemm(q, m), &|a, m| v.gemm(a, m));
     }
+    let _ = kernel;
+    let k = Packed::from_strided_rows(k, t, dh, stride);
+    let v = Packed::from_strided_cols(v, t, dh, stride);
+    go(t, &|q, m| gemm(q, m, &k, None), &|a, m| gemm(a, m, &v, None))
 }
