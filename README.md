@@ -4,7 +4,9 @@
 
 - Whisper-tiny encoder (4 layers) with 4-bit weights, fine-tuned further for 58 languages.
 - Zero dependencies. `no_std` + `alloc` without the default `std` feature.
-- SIMD: explicit NEON on ARM64, auto-vectorized SSE on x86-64 and SIMD128 on WebAssembly.
+- SIMD: on ARM64 smmla, sdot or plain NEON, picked at run time (with the `std` feature); NEON on 32-bit ARM,
+  auto-vectorized SSE on x86-64 and SIMD128 on WebAssembly. The `accelerate` feature uses Accelerate on Apple targets.
+- Weights stay 4-bit in memory: under 6 MB loaded.
 - Single-threaded, with no I/O. A loaded model is immutable, so the host can share it and owns all concurrency.
   The opt-in `threads` feature splits large matrix multiplies across cores on desktops.
 

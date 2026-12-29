@@ -3,7 +3,7 @@
 //! Model: Whisper-tiny encoder (4 layers, d=384) + attention pooling + linear head over the
 //! model's languages (v15: 58 languages + yue + `other`; v12: 15 + `other`; v7: 125 + `nospeech`), weights
 //! stored as 4-bit integers with one fp16 scale per 32 weights (~4.4 MB file).
-//! They stay 4-bit in memory (~7 MB in all).
+//! They stay 4-bit in memory (under 6 MB loaded).
 //!
 //! `no_std` + `alloc` without the default `std` feature; no I/O, no internal threads unless the
 //! `threads` feature is on.
@@ -39,7 +39,6 @@ use kernels::{Codes, Int4, Linear, Packed, Scratch, Weight, attend, gelu_inplace
 use spectrum::{BLOCK, Spectrum};
 
 /// Sample rate `predict` expects.
-
 pub const SAMPLE_RATE: u32 = 16_000;
 const N_FFT: usize = 400;
 const HOP: usize = 160;
