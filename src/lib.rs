@@ -82,7 +82,7 @@ pub struct Model {
     sisters: Vec<Vec<usize>>, // per language: its close languages (see `restrict`)
     mel_filters: Packed, // n_mels x N_BINS
     spectrum: Spectrum,
-    pos: Vec<f32>,       // MAX_POS x d sinusoids
+    pos: Positions,
     conv1: Linear,
     conv2: Linear,
     layers: Vec<Layer>,
@@ -286,7 +286,7 @@ impl Model {
             sisters,
             mel_filters,
             spectrum: Spectrum::new(),
-            pos: sinusoids(MAX_POS, d),
+            pos: Positions::new(d),
             conv1,
             conv2,
             layers,
@@ -442,9 +442,7 @@ impl Model {
         let col = im2col(&h, frames, d, t, 2);
         let mut x = self.conv2.apply(&col, t, s);
         gelu_inplace(&mut x);
-        for (v, p) in x.iter_mut().zip(&self.pos) {
-            *v += p;
-        }
+        self.pos.add_to(&mut x);
         for (i, layer) in self.layers.iter().enumerate() {
             // pooling reads only the first `valid` frames: the last layer computes just those rows
             let rows = if i + 1 == self.layers.len() { valid } else { t };
@@ -493,35 +491,60 @@ impl Model {
 
 /// Rows of [channel][tap] for a k=3, pad=1 convolution over time-major input (frames x ch).
 fn im2col(x: &[f32], frames: usize, ch: usize, out_frames: usize, stride: usize) -> Vec<f32> {
-    let mut col = vec![0.0; out_frames * ch * 3];
-    for (t, row) in col.chunks_exact_mut(ch * 3).enumerate() {
-        for j in 0..3 {
-            let src = (t * stride + j) as isize - 1;
-            if src < 0 || src as usize >= frames {
-                continue;
-            }
-            let s = &x[src as usize * ch..(src as usize + 1) * ch];
-            for (i, v) in s.iter().enumerate() {
-                row[i * 3 + j] = *v;
-            }
-        }
+    let mut col = Vec::with_capacity(out_frames * ch * 3);
+    let zeros = vec![0.0; ch];
+    // frame t - 1 of the input, zeros outside it
+    let frame = |t: usize| if (1..=frames).contains(&t) { &x[(t - 1) * ch..t * ch] } else { &zeros[..] };
+    for t in (0..out_frames).map(|t| t * stride) {
+        col.extend(frame(t).iter().zip(frame(t + 1)).zip(frame(t + 2)).flat_map(|((a, b), c)| [*a, *b, *c]));
     }
     col
 }
 
-/// Whisper's fixed sinusoidal positions: [sin | cos].
-fn sinusoids(len: usize, d: usize) -> Vec<f32> {
-    let half = d / 2;
-    let inc = (10000f64).ln() / (half - 1) as f64;
-    let mut p = vec![0.0; len * d];
-    for t in 0..len {
-        for i in 0..half {
-            let a = t as f64 * (-inc * i as f64).exp();
-            p[t * d + i] = a.sin() as f32;
-            p[t * d + half + i] = a.cos() as f32;
+/// Whisper's fixed sinusoidal positions, [sin | cos] of t * f(i): two tables, for the multiples of STEP and for what is
+/// left, put together by the angle sum (the whole table would be a third of the loaded model).
+struct Positions {
+    d: usize,
+    coarse: Vec<f32>, // t = 0, STEP, ..: rows of d
+    fine: Vec<f32>,   // t = 0..STEP
+}
+
+impl Positions {
+    const STEP: usize = 32;
+
+    fn new(d: usize) -> Positions {
+        let half = d / 2;
+        let inc = (10000f64).ln() / (half - 1) as f64;
+        let table = |rows: usize, step: usize| {
+            let mut p = vec![0.0; rows * d];
+            for i in 0..half {
+                let f = (-inc * i as f64).exp();
+                for (t, row) in p.chunks_exact_mut(d).enumerate() {
+                    let a = (t * step) as f64 * f;
+                    row[i] = a.sin() as f32;
+                    row[half + i] = a.cos() as f32;
+                }
+            }
+            p
+        };
+        Positions { d, coarse: table(MAX_POS.div_ceil(Self::STEP), Self::STEP), fine: table(Self::STEP, 1) }
+    }
+
+    /// Adds them to the rows of x, for t = 0 on.
+    fn add_to(&self, x: &mut [f32]) {
+        let half = self.d / 2;
+        for (rows, coarse) in x.chunks_mut(Self::STEP * self.d).zip(self.coarse.chunks_exact(self.d)) {
+            let (sin_a, cos_a) = coarse.split_at(half);
+            for (row, fine) in rows.chunks_exact_mut(self.d).zip(self.fine.chunks_exact(self.d)) {
+                let (sin_b, cos_b) = fine.split_at(half);
+                let (s, c) = row.split_at_mut(half);
+                for i in 0..half {
+                    s[i] += sin_a[i] * cos_b[i] + cos_a[i] * sin_b[i];
+                    c[i] += cos_a[i] * cos_b[i] - sin_a[i] * sin_b[i];
+                }
+            }
         }
     }
-    p
 }
 
 /// Sample rates `resample` and `predict_resampled` take (the filter length grows with the ratio of the rates).
@@ -654,6 +677,32 @@ fn restrict_probs(langs: &[String], sisters: &[Vec<usize>], probs: &[f32], allow
         out.iter_mut().for_each(|v| *v /= sum);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions_are_the_sinusoids() {
+        let d = 384;
+        let mut x = vec![0.0; MAX_POS * d];
+        Positions::new(d).add_to(&mut x);
+        let inc = (10000f64).ln() / (d / 2 - 1) as f64;
+        for (t, row) in x.chunks_exact(d).enumerate() {
+            for i in 0..d / 2 {
+                let a = t as f64 * (-inc * i as f64).exp();
+                assert!((row[i] as f64 - a.sin()).abs() < 3e-7 && (row[d / 2 + i] as f64 - a.cos()).abs() < 3e-7, "t {t}, {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn im2col_takes_three_frames_and_pads() {
+        let x = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]; // 4 frames of 2 channels
+        assert_eq!(im2col(&x, 4, 2, 4, 1), [0.0, 1.0, 3.0, 0.0, 2.0, 4.0, 1.0, 3.0, 5.0, 2.0, 4.0, 6.0, 3.0, 5.0, 7.0, 4.0, 6.0, 8.0, 5.0, 7.0, 0.0, 6.0, 8.0, 0.0]);
+        assert_eq!(im2col(&x, 4, 2, 2, 2), [0.0, 1.0, 3.0, 0.0, 2.0, 4.0, 3.0, 5.0, 7.0, 4.0, 6.0, 8.0]);
+    }
 }
 
 #[cfg(test)]
