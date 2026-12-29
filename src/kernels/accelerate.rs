@@ -150,11 +150,11 @@ fn at_least(v: &mut Vec<f32>, n: usize) -> &mut [f32] {
 }
 
 impl Int4 {
-    /// The rows of `parts` one after another; all have the same columns and groups. None if they don't, or a group
-    /// isn't a whole part of a row.
+    /// The rows of `parts` one after another; all have the same columns and groups. None if they don't, a group isn't a
+    /// whole part of a row, or a row isn't whole bytes.
     pub fn new(parts: &[Codes]) -> Option<Int4> {
         let (k, group) = (parts[0].cols, parts[0].group);
-        if group == 0 || k % group != 0 || parts.iter().any(|p| p.cols != k || p.group != group) {
+        if group == 0 || k % 2 != 0 || k % group != 0 || parts.iter().any(|p| p.cols != k || p.group != group) {
             return None;
         }
         let n: usize = parts.iter().map(|p| p.rows).sum();
@@ -164,9 +164,11 @@ impl Int4 {
         for j in 0..n {
             let (part, row) = part_of(parts, j);
             let (at, high) = (j / W * 16 + j % 16, j % W >= 16);
-            for kk in 0..k {
-                let v = part.nibble(row, kk);
-                w[kk * np / 2 + at] |= if high { v << 4 } else { v };
+            // two weights of this output a byte, for two rows of w
+            for (w, codes) in w.chunks_exact_mut(np).zip(part.row(row)) {
+                let v = codes ^ 0x88;
+                w[at] |= if high { v << 4 } else { v & 15 };
+                w[np / 2 + at] |= if high { v & 0xf0 } else { v >> 4 };
             }
             for c in 0..k / group {
                 s[c * np + j] = part.scale(row, c);

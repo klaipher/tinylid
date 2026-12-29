@@ -21,7 +21,8 @@ pub use {float::{Packed, gemm}, int4::{Int4, Scratch, attend}};
 mod math;
 pub use math::{gelu_inplace, layer_norm_inplace, ln, softmax_inplace};
 
-/// A matrix as the model file has it: two weights a byte (code + 8, the first in the low bits), row after row, and a
+/// A matrix as the model file has it: two weights a byte (their values + 8, the first in the low bits; the byte ^ 0x88 is them in
+/// two's complement), row after row, and a
 /// scale per `group` weights of a row.
 pub struct Codes<'a> {
     pub rows: usize,
@@ -32,11 +33,10 @@ pub struct Codes<'a> {
 }
 
 impl Codes<'_> {
-    /// Weight (row, col) as a two's complement nibble (its value is that times the scale).
+    /// The bytes of a row (of an even number of weights).
     #[inline(always)]
-    fn nibble(&self, row: usize, col: usize) -> u8 {
-        let i = row * self.cols + col;
-        ((self.packed[i / 2] >> (4 * (i % 2))) & 15) ^ 8
+    fn row(&self, row: usize) -> &[u8] {
+        &self.packed[row * self.cols / 2..(row + 1) * self.cols / 2]
     }
 
     fn scale(&self, row: usize, group: usize) -> f32 {

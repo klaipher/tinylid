@@ -36,9 +36,14 @@ impl Int4 {
         for j in 0..n {
             let (part, row) = part_of(parts, j);
             let (jp, o) = (j / 8, j % 8);
-            for kk in 0..k {
-                let v = part.nibble(row, kk);
-                w[jp * k * 4 + (kk / 16) * 64 + (o / 2) * 16 + (o % 2) * 8 + kk % 8] |= if (kk / 8) % 2 == 1 { v << 4 } else { v };
+            // 16 weights: the first 8 in the low nibbles of 8 bytes, the next 8 in their high ones
+            for (w, codes) in w[jp * k * 4..(jp + 1) * k * 4].chunks_exact_mut(64).zip(part.row(row).chunks_exact(8)) {
+                let w = &mut w[(o / 2) * 16 + (o % 2) * 8..][..8];
+                for i in 0..4 {
+                    let (a, b) = (codes[i] ^ 0x88, codes[4 + i] ^ 0x88);
+                    w[2 * i] = (a & 15) | (b << 4);
+                    w[2 * i + 1] = (a >> 4) | (b & 0xf0);
+                }
             }
             for c in 0..ng {
                 s[(jp * ng + c) * 8 + o] = part.scale(row, c) / 16.0;
