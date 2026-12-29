@@ -231,13 +231,20 @@ fn widen_step(w: &[u8; 16], s: &[f32; W], out: &mut [f32; W]) {
     }
 }
 
+/// Rows of attention weights computed at a time.
+const ATT_ROWS: usize = 512;
+
 /// One attention head: out[r] = softmax(q[r] K^T) V for the first `rows` of the t frames. `qkv` has a row every
 /// `stride` values with the head's q, k and v (`dh` values each) at the columns `at`; the result goes to columns
 /// `at_out`.. of the rows of `out`, `stride_out` apart.
 #[allow(clippy::too_many_arguments)]
 pub fn attend(qkv: &[f32], stride: usize, at: [usize; 3], t: usize, rows: usize, dh: usize, out: &mut [f32], stride_out: usize, at_out: usize, scratch: &mut Scratch) {
-    let att = at_least(&mut scratch.att, rows * t);
-    product(&qkv[at[0]..], stride, rows, Right { data: &qkv[at[1]..], stride, rows: true }, t, dh, None, att, t);
-    att.chunks_exact_mut(t).for_each(softmax_inplace);
-    product(att, t, rows, Right { data: &qkv[at[2]..], stride, rows: false }, dh, t, None, &mut out[at_out..], stride_out);
+    // a block of rows at a time, so its weights stay in the cache from one step to the next
+    for r in (0..rows).step_by(ATT_ROWS) {
+        let m = ATT_ROWS.min(rows - r);
+        let att = at_least(&mut scratch.att, m * t);
+        product(&qkv[r * stride + at[0]..], stride, m, Right { data: &qkv[at[1]..], stride, rows: true }, t, dh, None, att, t);
+        att.chunks_exact_mut(t).for_each(softmax_inplace);
+        product(att, t, m, Right { data: &qkv[at[2]..], stride, rows: false }, dh, t, None, &mut out[r * stride_out + at_out..], stride_out);
+    }
 }
