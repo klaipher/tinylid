@@ -26,6 +26,7 @@ mod ffi;
 mod kernels;
 #[cfg(all(not(feature = "std"), feature = "c-api", not(target_arch = "wasm32"), not(test)))]
 mod no_std_runtime;
+mod spectrum;
 
 use alloc::string::String;
 use alloc::vec;
@@ -35,6 +36,7 @@ use core::f64::consts::PI;
 #[cfg(not(feature = "std"))]
 use compat::{F32Ext, F64Ext};
 use kernels::{Packed, gelu_inplace, gemm, layer_norm_inplace, ln, softmax_inplace};
+use spectrum::{BLOCK, Spectrum};
 
 /// Sample rate `predict` expects.
 
@@ -86,7 +88,7 @@ pub struct Model {
     langs: Vec<String>,
     sisters: Vec<Vec<usize>>, // per language: its close languages (see `restrict`)
     mel_filters: Packed, // n_mels x N_BINS
-    dft: Packed,         // (2 * N_BINS) x N_FFT: Hann-windowed cos/sin rows
+    spectrum: Spectrum,
     pos: Vec<f32>,       // MAX_POS x d sinusoids
     conv1: Packed,
     conv1_b: Vec<f32>,
@@ -249,7 +251,7 @@ impl Model {
             langs,
             sisters,
             mel_filters,
-            dft: Packed::from_rows(&dft_basis(), 2 * N_BINS, N_FFT),
+            spectrum: Spectrum::new(),
             pos: sinusoids(MAX_POS, d),
             conv1,
             conv1_b,
@@ -357,23 +359,33 @@ impl Model {
     fn log_mel(&self, audio: &[f32]) -> Vec<f32> {
         let frames = audio.len() / HOP;
         let last = audio.len() as isize - 1;
-        let mut windows = vec![0.0; frames * N_FFT];
-        for (t, w) in windows.chunks_exact_mut(N_FFT).enumerate() {
-            for (j, v) in w.iter_mut().enumerate() {
+        let mut mel = Vec::with_capacity(frames * self.n_mels);
+        let mut windows = vec![0.0; frames.min(BLOCK) * N_FFT];
+        let mut power = vec![0.0; frames.min(BLOCK) * N_BINS];
+        for t0 in (0..frames).step_by(BLOCK) {
+            let m = BLOCK.min(frames - t0);
+            for (t, w) in (t0..t0 + m).zip(windows.chunks_exact_mut(N_FFT)) {
                 // centered frames with reflect padding (torch.stft center=True)
-                let mut i = (t * HOP + j) as isize - (N_FFT / 2) as isize;
-                if i < 0 {
-                    i = -i;
+                let start = (t * HOP) as isize - (N_FFT / 2) as isize;
+                if start >= 0 && start as usize + N_FFT <= audio.len() {
+                    w.copy_from_slice(&audio[start as usize..][..N_FFT]);
+                    continue;
                 }
-                if i > last {
-                    i = 2 * last - i;
+                for (j, v) in w.iter_mut().enumerate() {
+                    let mut i = start + j as isize;
+                    if i < 0 {
+                        i = -i;
+                    }
+                    if i > last {
+                        i = 2 * last - i;
+                    }
+                    *v = audio[i.clamp(0, last) as usize];
                 }
-                *v = audio[i.clamp(0, last) as usize];
             }
+            let power = &mut power[..m * N_BINS];
+            self.spectrum.power(&windows[..m * N_FFT], power);
+            mel.extend_from_slice(&gemm(power, m, &self.mel_filters, None));
         }
-        let spec = gemm(&windows, frames, &self.dft, None);
-        let power: Vec<f32> = spec.chunks_exact(2).map(|c| c[0] * c[0] + c[1] * c[1]).collect();
-        let mut mel = gemm(&power, frames, &self.mel_filters, None);
         let mut max = f32::MIN;
         for v in mel.iter_mut() {
             *v = ln(v.max(1e-10)) * core::f32::consts::LOG10_E;
@@ -483,20 +495,6 @@ fn im2col(x: &[f32], frames: usize, ch: usize, out_frames: usize, stride: usize)
         }
     }
     col
-}
-
-/// Rows 2k / 2k+1: periodic-Hann-windowed cos / sin of frequency bin k.
-fn dft_basis() -> Vec<f32> {
-    let mut b = vec![0.0; 2 * N_BINS * N_FFT];
-    for k in 0..N_BINS {
-        for n in 0..N_FFT {
-            let w = 0.5 - 0.5 * (2.0 * PI * n as f64 / N_FFT as f64).cos();
-            let a = 2.0 * PI * ((k * n) % N_FFT) as f64 / N_FFT as f64;
-            b[2 * k * N_FFT + n] = (w * a.cos()) as f32;
-            b[(2 * k + 1) * N_FFT + n] = (w * a.sin()) as f32;
-        }
-    }
-    b
 }
 
 /// Whisper's fixed sinusoidal positions: [sin | cos].

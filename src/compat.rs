@@ -9,12 +9,11 @@ pub(crate) use libm_shim::{F32Ext, F64Ext};
 
 #[cfg(not(feature = "std"))]
 mod libm_shim {
-    #![allow(unsafe_code)]
+    #![allow(unsafe_code, dead_code)] // not every target needs every function
 
     unsafe extern "C" {
         fn sqrtf(x: f32) -> f32;
         fn floorf(x: f32) -> f32;
-        fn log10f(x: f32) -> f32;
         fn sin(x: f64) -> f64;
         fn cos(x: f64) -> f64;
         fn log(x: f64) -> f64;
@@ -26,7 +25,6 @@ mod libm_shim {
     pub(crate) trait F32Ext {
         fn sqrt(self) -> Self;
         fn floor(self) -> Self;
-        fn log10(self) -> Self;
     }
 
     impl F32Ext for f32 {
@@ -37,10 +35,6 @@ mod libm_shim {
         #[inline]
         fn floor(self) -> Self {
             unsafe { floorf(self) }
-        }
-        #[inline]
-        fn log10(self) -> Self {
-            unsafe { log10f(self) }
         }
     }
 
