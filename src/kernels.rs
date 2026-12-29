@@ -1,6 +1,7 @@
 //! Matrix kernels. Weights stay as the file has them, 4-bit integers with a scale per group (`Int4`); a few small
 //! matrices are f32 (`Packed`). With the `accelerate` feature on Apple targets every product goes to Accelerate
-//! (`accelerate.rs`), elsewhere to the vector unit (`float.rs`, `int4.rs`): the same items either way.
+//! (`accelerate.rs`), elsewhere to the vector unit (`float.rs`, `int4.rs` and on aarch64 `integer.rs`, `neon.rs`): the
+//! same items either way.
 
 use alloc::vec::Vec;
 
@@ -13,6 +14,10 @@ pub use accelerate::{Int4, Packed, Scratch, attend, gemm};
 mod float;
 #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 mod int4;
+#[cfg(all(target_arch = "aarch64", not(all(feature = "accelerate", target_vendor = "apple"))))]
+mod integer;
+#[cfg(all(target_arch = "aarch64", not(all(feature = "accelerate", target_vendor = "apple"))))]
+mod neon;
 #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 mod par;
 #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
@@ -21,9 +26,8 @@ pub use {float::{Packed, gemm}, int4::{Int4, Scratch, attend}};
 mod math;
 pub use math::{gelu_inplace, layer_norm_inplace, ln, softmax_inplace};
 
-/// A matrix as the model file has it: two weights a byte (their values + 8, the first in the low bits; the byte ^ 0x88 is them in
-/// two's complement), row after row, and a
-/// scale per `group` weights of a row.
+/// A matrix as the model file has it: two weights a byte (their values + 8, the first in the low bits; the byte ^ 0x88
+/// is them in two's complement), row after row, and a scale per `group` weights of a row.
 pub struct Codes<'a> {
     pub rows: usize,
     pub cols: usize,
@@ -92,6 +96,8 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
 mod gemm_tests {
     use super::*;
     use alloc::vec;
+    #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
+    use int4::Kernel;
 
     /// out[i][j] = bias[j] + sum_p a[i][p] * w(j, p), in f64.
     fn reference(a: &[f32], m: usize, k: usize, n: usize, w: impl Fn(usize, usize) -> f32, bias: Option<&[f32]>) -> Vec<f64> {
@@ -167,13 +173,45 @@ mod gemm_tests {
                 let i = row * k + p;
                 (((part.packed[i / 2] >> (4 * (i % 2))) & 15) as f32 - 8.0) * part.scales[i / group]
             };
-            let w = Int4::new(&parts).unwrap();
             let (a, bias) = (values(m * k, 1), values(n, 4));
             let mut s = Scratch::default();
             for b in [None, Some(&bias[..])] {
-                close(&w.gemm(&a, m, b, &mut s), &reference(&a, m, k, n, weight, b), k, "int4");
+                let want = reference(&a, m, k, n, weight, b);
+                #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+                close(&Int4::new(&parts).unwrap().gemm(&a, m, b, &mut s), &want, k, "int4");
+                #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
+                for kernel in Kernel::ALL.into_iter().filter(|k| k.runs_here()) {
+                    let got = Int4::for_kernel(kernel, &parts).unwrap().gemm(&a, m, b, &mut s);
+                    if kernel == Kernel::Float {
+                        close(&got, &want, k, "int4");
+                    } else {
+                        let want = quantized(&a, m, k, group, n, weight, |j, p| { let (part, row) = part_of(&parts, j); part.scale(row, p / group) }, b);
+                        assert!(got == want, "{kernel:?} {m}x{k}x{n}");
+                    }
+                }
             }
         }
+    }
+
+    /// The integer kernels' result, bit for bit: activations rounded to 127ths of the largest of their row and group,
+    /// exact sums of a group, then the same f32 steps. `w` is the weights, `scale` theirs (w = code * scale).
+    #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
+    #[allow(clippy::too_many_arguments)]
+    fn quantized(a: &[f32], m: usize, k: usize, group: usize, n: usize, w: impl Fn(usize, usize) -> f32, scale: impl Fn(usize, usize) -> f32, bias: Option<&[f32]>) -> Vec<f32> {
+        let mut out = vec![0f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut sum = 0f32;
+                for c in (0..k).step_by(group) {
+                    let x = &a[i * k + c..][..group];
+                    let max = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    let codes: i32 = (0..group).map(|p| (x[p] * (127.0 / max)).round() as i32 * (w(j, c + p) / scale(j, c)).round() as i32 * 16).sum();
+                    sum = (codes as f32).mul_add(scale(j, c) / 16.0 * (max / 127.0), sum);
+                }
+                out[i * n + j] = sum + bias.map_or(0.0, |b| b[j]);
+            }
+        }
+        out
     }
 
     /// Groups a layout can't hold are refused (the caller keeps such weights as f32).
