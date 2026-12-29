@@ -1,10 +1,10 @@
 //! Matrix multiplies on Accelerate (`accelerate` feature, Apple targets): `cblas_sgemm`, which Apple runs on the CPU's
-//! matrix unit (AMX from A13 / M1, SME on M4 / A18 class) where there is one, and on NEON elsewhere. The same
-//! `Packed` / `gemm` as the panel kernel in `kernels.rs`, ~15x faster per multiply single-threaded on an M4
-//! (98 -> ~1500 GFLOP/s at tinylid's shapes), so a whole pass ~4x. Sums run in a different order than the panel
-//! kernel's, so results agree to float rounding, not bit for bit. The host links Accelerate.framework.
+//! matrix unit (AMX from A13 / M1, SME on M4 / A18 class) where there is one, and on NEON elsewhere. 4-bit weights are
+//! widened to f32 for each product, into a buffer the next one reuses. Sums run in a different order than the panel
+//! kernel's (`float.rs`), so results agree to float rounding, not bit for bit. The host links Accelerate.framework.
 #![allow(unsafe_code)]
 
+use super::{Codes, part_of, softmax_inplace};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -33,57 +33,211 @@ const ROW_MAJOR: i32 = 101;
 const NO_TRANS: i32 = 111;
 const TRANS: i32 = 112;
 
-/// The right-hand matrix as given (no repacking): n x k rows (`from_rows`, PyTorch Linear layout) or k x n
-/// (`from_cols`).
-pub struct Packed {
-    pub n: usize,
-    pub k: usize,
-    data: Vec<f32>,
-    rows: bool, // data is n x k (multiply by its transpose); else k x n
-}
-
-impl Packed {
-    /// From b (n x k): row j holds the weights of output column j (PyTorch Linear layout).
-    pub fn from_rows(b: &[f32], n: usize, k: usize) -> Packed {
-        Packed { n, k, data: b[..n * k].to_vec(), rows: true }
-    }
-
-    /// From b (k x n), row-major.
-    pub fn from_cols(b: &[f32], k: usize, n: usize) -> Packed {
-        Packed { n, k, data: b[..k * n].to_vec(), rows: false }
-    }
-}
-
 /// A matrix dimension as cblas takes it. tinylid's are bounded by the model header (d <= 8192, ffn <= 65536,
 /// languages <= 4096) and 30 s of audio (3000 frames); a larger one is a bug.
 fn dim(v: usize) -> i32 {
     i32::try_from(v).expect("tinylid: matrix dimension out of range")
 }
 
+/// The right-hand matrix of a product, as it lies in memory.
+#[derive(Clone, Copy)]
+struct Right<'a> {
+    data: &'a [f32],
+    stride: usize,
+    /// n x k (multiplied by its transpose), else k x n.
+    rows: bool,
+}
+
+/// A product is split into calls of at most this many multiply-adds: a bigger one (a pass over 30 s has them) wakes
+/// Accelerate's own threads, which costs a third more cycles than it saves time.
+const MAX_WORK: usize = 400_000_000;
+
+/// Rows of `out` (`stride_out` apart, n values each) = the m rows of `a` (`stride_a` apart, k values) * b (+ bias per
+/// column).
+#[allow(clippy::too_many_arguments)]
+fn product(a: &[f32], stride_a: usize, m: usize, b: Right, n: usize, k: usize, bias: Option<&[f32]>, out: &mut [f32], stride_out: usize) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    let need = |rows: usize, cols: usize, stride: usize| (rows - 1).checked_mul(stride).and_then(|v| v.checked_add(cols)).expect("tinylid: matrix too large");
+    assert!(stride_out >= n && out.len() >= need(m, n, stride_out));
+    for r in out.chunks_mut(stride_out).take(m) {
+        match bias {
+            Some(bias) => r[..n].copy_from_slice(&bias[..n]),
+            None => r[..n].fill(0.0),
+        }
+    }
+    if k == 0 {
+        return;
+    }
+    let (rows_b, cols_b) = if b.rows { (n, k) } else { (k, n) };
+    assert!(stride_a >= k && a.len() >= need(m, k, stride_a) && b.stride >= cols_b && b.data.len() >= need(rows_b, cols_b, b.stride));
+    let beta = if bias.is_some() { 1.0 } else { 0.0 };
+    let block = (MAX_WORK / (n * k)).max(1);
+    for i in (0..m).step_by(block) {
+        let rows = block.min(m - i);
+        // SAFETY: the matrices are as large as asserted (rows i.. are among the m); cblas reads m x k values of a and
+        // n x k of b and writes m x n of out, rows their strides apart, and every dimension is at least 1.
+        unsafe {
+            cblas_sgemm(
+                ROW_MAJOR,
+                NO_TRANS,
+                if b.rows { TRANS } else { NO_TRANS },
+                dim(rows),
+                dim(n),
+                dim(k),
+                1.0,
+                a.as_ptr().add(i * stride_a),
+                dim(stride_a),
+                b.data.as_ptr(),
+                dim(b.stride),
+                beta,
+                out.as_mut_ptr().add(i * stride_out),
+                dim(stride_out),
+            );
+        }
+    }
+}
+
+/// The right-hand matrix as given (no repacking): n x k rows, PyTorch Linear layout.
+pub struct Packed {
+    pub n: usize,
+    pub k: usize,
+    data: Vec<f32>,
+}
+
+impl Packed {
+    /// From b (n x k): row j holds the weights of output column j.
+    pub fn from_rows(b: &[f32], n: usize, k: usize) -> Packed {
+        Packed { n, k, data: b[..n * k].to_vec() }
+    }
+}
+
 /// out (m x n) = a (m x k) * B (+ bias per column).
 pub fn gemm(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>) -> Vec<f32> {
-    let (n, k) = (b.n, b.k);
-    assert!(a.len() >= m * k);
-    let mut out = match bias {
-        Some(bias) => {
-            let bias = &bias[..n];
-            let mut out = Vec::with_capacity(m * n);
-            for _ in 0..m {
-                out.extend_from_slice(bias);
-            }
-            out
-        }
-        None => vec![0.0; m * n],
-    };
-    if m == 0 || n == 0 || k == 0 {
-        return out;
-    }
-    let (trans_b, ldb) = if b.rows { (TRANS, k) } else { (NO_TRANS, n) };
-    let beta = if bias.is_some() { 1.0 } else { 0.0 };
-    // SAFETY: a holds m x k values (asserted), b.data n x k or k x n (its constructors), out m x n; cblas reads and
-    // writes only those (lda = k, ldb as the layout, ldc = n), and every dimension is at least 1.
-    unsafe {
-        cblas_sgemm(ROW_MAJOR, NO_TRANS, trans_b, dim(m), dim(n), dim(k), 1.0, a.as_ptr(), dim(k), b.data.as_ptr(), dim(ldb), beta, out.as_mut_ptr(), dim(n));
-    }
+    let mut out = vec![0.0; m * b.n];
+    product(a, b.k, m, Right { data: &b.data, stride: b.k, rows: true }, b.n, b.k, bias, &mut out, b.n);
     out
+}
+
+/// Outputs a widening step takes.
+const W: usize = 32;
+
+/// Weights as 4-bit integers with one f32 scale per `group` weights of an output, stored the way they are widened: k
+/// rows of n outputs, W of them in 16 bytes (the first 16 in the low nibbles, the next 16 in the high ones, two's
+/// complement). n is padded to a multiple of W.
+pub struct Int4 {
+    n: usize,
+    k: usize,
+    group: usize,
+    w: Vec<u8>,  // k x padded n / 2
+    s: Vec<f32>, // k / group x padded n
+}
+
+/// Buffers kept from one product of a pass to the next.
+#[derive(Default)]
+pub struct Scratch {
+    w: Vec<f32>,
+    att: Vec<f32>,
+}
+
+/// `v` with at least n values (old contents or zeros).
+fn at_least(v: &mut Vec<f32>, n: usize) -> &mut [f32] {
+    if v.len() < n {
+        *v = vec![0.0; n];
+    }
+    &mut v[..n]
+}
+
+impl Int4 {
+    /// The rows of `parts` one after another; all have the same columns and groups. None if they don't, or a group
+    /// isn't a whole part of a row.
+    pub fn new(parts: &[Codes]) -> Option<Int4> {
+        let (k, group) = (parts[0].cols, parts[0].group);
+        if group == 0 || k % group != 0 || parts.iter().any(|p| p.cols != k || p.group != group) {
+            return None;
+        }
+        let n: usize = parts.iter().map(|p| p.rows).sum();
+        let np = n.next_multiple_of(W);
+        let mut w = vec![0u8; k * np / 2];
+        let mut s = vec![0f32; k / group * np];
+        for j in 0..n {
+            let (part, row) = part_of(parts, j);
+            let (at, high) = (j / W * 16 + j % 16, j % W >= 16);
+            for kk in 0..k {
+                let v = part.nibble(row, kk);
+                w[kk * np / 2 + at] |= if high { v << 4 } else { v };
+            }
+            for c in 0..k / group {
+                s[c * np + j] = part.scale(row, c);
+            }
+        }
+        Some(Int4 { n, k, group, w, s })
+    }
+
+    /// The weights as f32, k rows of padded n.
+    fn widen(&self, out: &mut [f32]) {
+        let np = self.n.next_multiple_of(W);
+        assert!(out.len() == self.k * np && self.w.len() == self.k * np / 2 && self.s.len() == self.k / self.group * np);
+        for ((kk, w), out) in self.w.chunks_exact(np / 2).enumerate().zip(out.chunks_exact_mut(np)) {
+            let s = &self.s[kk / self.group * np..][..np];
+            for ((w, s), out) in w.chunks_exact(16).zip(s.chunks_exact(W)).zip(out.chunks_exact_mut(W)) {
+                widen_step(w.try_into().unwrap(), s.try_into().unwrap(), out.try_into().unwrap());
+            }
+        }
+    }
+
+    /// out (m x n) = a (m x k) * W^T (+ bias).
+    pub fn gemm(&self, a: &[f32], m: usize, bias: Option<&[f32]>, scratch: &mut Scratch) -> Vec<f32> {
+        let np = self.n.next_multiple_of(W);
+        let w = at_least(&mut scratch.w, self.k * np);
+        self.widen(w);
+        let mut out = vec![0.0; m * self.n];
+        product(a, self.k, m, Right { data: w, stride: np, rows: false }, self.n, self.k, bias, &mut out, self.n);
+        out
+    }
+}
+
+/// out[i] = weight i * s[i].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn widen_step(w: &[u8; 16], s: &[f32; W], out: &mut [f32; W]) {
+    use core::arch::aarch64::*;
+    // The high byte of -8..=7 as f16 (the low one is 0), by nibble
+    const F16: [u8; 16] = [0, 0x3c, 0x40, 0x42, 0x44, 0x45, 0x46, 0x47, 0xc8, 0xc7, 0xc6, 0xc5, 0xc4, 0xc2, 0xc0, 0xbc];
+    // SAFETY: NEON is mandatory on aarch64 (fcvtl from f16 belongs to it); the arrays hold what is read and written.
+    unsafe {
+        let (t, v) = (vld1q_u8(F16.as_ptr()), vld1q_u8(w.as_ptr()));
+        let (mut s, mut o) = (s.as_ptr(), out.as_mut_ptr());
+        for x in [vandq_u8(v, vdupq_n_u8(15)), vshrq_n_u8::<4>(v)] {
+            let x = vqtbl1q_u8(t, x);
+            for x in [vshll_n_u8::<8>(vget_low_u8(x)), vshll_high_n_u8::<8>(x)] {
+                let (a, b): (float32x4_t, float32x4_t);
+                core::arch::asm!("fcvtl {a:v}.4s, {x:v}.4h", "fcvtl2 {b:v}.4s, {x:v}.8h", a = out(vreg) a, b = out(vreg) b, x = in(vreg) x, options(pure, nomem, nostack));
+                vst1q_f32(o, vmulq_f32(a, vld1q_f32(s)));
+                vst1q_f32(o.add(4), vmulq_f32(b, vld1q_f32(s.add(4))));
+                (s, o) = (s.add(8), o.add(8));
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn widen_step(w: &[u8; 16], s: &[f32; W], out: &mut [f32; W]) {
+    for i in 0..16 {
+        out[i] = ((w[i] << 4) as i8 >> 4) as f32 * s[i];
+        out[16 + i] = (w[i] as i8 >> 4) as f32 * s[16 + i];
+    }
+}
+
+/// One attention head: out[r] = softmax(q[r] K^T) V for the first `rows` of the t frames. `qkv` has a row every
+/// `stride` values with the head's q, k and v (`dh` values each) at the columns `at`; the result goes to columns
+/// `at_out`.. of the rows of `out`, `stride_out` apart.
+#[allow(clippy::too_many_arguments)]
+pub fn attend(qkv: &[f32], stride: usize, at: [usize; 3], t: usize, rows: usize, dh: usize, out: &mut [f32], stride_out: usize, at_out: usize, scratch: &mut Scratch) {
+    let att = at_least(&mut scratch.att, rows * t);
+    product(&qkv[at[0]..], stride, rows, Right { data: &qkv[at[1]..], stride, rows: true }, t, dh, None, att, t);
+    att.chunks_exact_mut(t).for_each(softmax_inplace);
+    product(att, t, rows, Right { data: &qkv[at[2]..], stride, rows: false }, dh, t, None, &mut out[at_out..], stride_out);
 }

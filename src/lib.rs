@@ -3,7 +3,7 @@
 //! Model: Whisper-tiny encoder (4 layers, d=384) + attention pooling + linear head over the
 //! model's languages (v15: 58 languages + yue + `other`; v12: 15 + `other`; v7: 125 + `nospeech`), weights
 //! stored as 4-bit integers with one fp16 scale per 32 weights (~4.4 MB file).
-//! Weights are dequantized to f32 on load (~31 MB RAM).
+//! They stay 4-bit in memory (~7 MB in all).
 //!
 //! `no_std` + `alloc` without the default `std` feature; no I/O, no internal threads unless the
 //! `threads` feature is on.
@@ -35,7 +35,7 @@ use core::f64::consts::PI;
 
 #[cfg(not(feature = "std"))]
 use compat::{F32Ext, F64Ext};
-use kernels::{Packed, gelu_inplace, gemm, layer_norm_inplace, ln, softmax_inplace};
+use kernels::{Codes, Int4, Linear, Packed, Scratch, Weight, attend, gelu_inplace, gemm, layer_norm_inplace, ln, softmax_inplace};
 use spectrum::{BLOCK, Spectrum};
 
 /// Sample rate `predict` expects.
@@ -66,18 +66,11 @@ pub trait HostClassifier {
 
 struct Layer {
     ln1: (Vec<f32>, Vec<f32>),
-    q: Packed,
-    q_b: Vec<f32>,
-    k: Packed,
-    v: Packed,
-    v_b: Vec<f32>,
-    o: Packed,
-    o_b: Vec<f32>,
+    qkv: Linear, // q / sqrt(head width), k and v stacked: 3d x d
+    o: Linear,
     ln2: (Vec<f32>, Vec<f32>),
-    fc1: Packed,
-    fc1_b: Vec<f32>,
-    fc2: Packed,
-    fc2_b: Vec<f32>,
+    fc1: Linear,
+    fc2: Linear,
 }
 
 /// A loaded model. Immutable after loading, so one instance can serve concurrent `predict` calls.
@@ -90,17 +83,14 @@ pub struct Model {
     mel_filters: Packed, // n_mels x N_BINS
     spectrum: Spectrum,
     pos: Vec<f32>,       // MAX_POS x d sinusoids
-    conv1: Packed,
-    conv1_b: Vec<f32>,
-    conv2: Packed,
-    conv2_b: Vec<f32>,
+    conv1: Linear,
+    conv2: Linear,
     layers: Vec<Layer>,
     ln_out: (Vec<f32>, Vec<f32>),
     pool: Vec<f32>,
     pool_b: Vec<f32>,
     norm: (Vec<f32>, Vec<f32>),
-    head: Packed,
-    head_b: Vec<f32>,
+    head: Linear,
 }
 
 struct Reader<'a> {
@@ -129,39 +119,92 @@ impl<'a> Reader<'a> {
     }
 
     /// A tensor as written by export_rust.py: f32, or 4-bit with an fp16 scale per `group` weights.
-    fn mat(&mut self, rows: usize, cols: usize) -> Result<Vec<f32>, &'static str> {
+    fn tensor(&mut self, rows: usize, cols: usize) -> Result<Tensor<'a>, &'static str> {
         let kind = self.u8()?;
         if self.u32()? != rows || self.u32()? != cols {
             return Err("unexpected tensor shape");
         }
         let n = rows.checked_mul(cols).ok_or("unexpected tensor shape")?;
-        let data = match kind {
-            0 => self.f32s(n)?,
+        match kind {
+            0 => Ok(Tensor::F32(self.f32s(n)?)),
             1 => {
                 let group = self.u32()?;
                 if group == 0 || n % group != 0 || n % 2 != 0 {
                     return Err("bad quantization group");
                 }
-                let scales: Vec<f32> = self
-                    .take(n / group * 2)?
-                    .chunks_exact(2)
-                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                    .collect();
-                let packed = self.take(n / 2)?;
-                (0..n).map(|i| (((packed[i / 2] >> (4 * (i % 2))) & 15) as f32 - 8.0) * scales[i / group]).collect()
+                let scales = self.take(n / group * 2)?.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+                Ok(Tensor::Int4(Codes { rows, cols, group, packed: self.take(n / 2)?, scales }))
             }
-            _ => return Err("unknown tensor kind"),
-        };
-        Ok(data)
+            _ => Err("unknown tensor kind"),
+        }
     }
 
-    fn packed(&mut self, rows: usize, cols: usize) -> Result<Packed, &'static str> {
-        Ok(Packed::from_rows(&self.mat(rows, cols)?, rows, cols))
+    fn mat(&mut self, rows: usize, cols: usize) -> Result<Vec<f32>, &'static str> {
+        Ok(self.tensor(rows, cols)?.into_f32())
     }
 
     fn vec(&mut self, n: usize) -> Result<Vec<f32>, &'static str> {
         self.mat(n, 1)
     }
+
+    /// Weights (rows x cols), then a bias per row.
+    fn linear(&mut self, rows: usize, cols: usize) -> Result<Linear, &'static str> {
+        let w = self.tensor(rows, cols)?;
+        Ok(Linear { w: stack(vec![w], cols), b: self.vec(rows)? })
+    }
+
+    /// q, k and v (d x d, k without a bias) as one layer of 3d outputs, q's times `q_scale`.
+    fn qkv(&mut self, d: usize, q_scale: f32) -> Result<Linear, &'static str> {
+        let mut q = self.tensor(d, d)?;
+        match &mut q {
+            Tensor::F32(w) => w.iter_mut().for_each(|v| *v *= q_scale),
+            Tensor::Int4(c) => c.scales.iter_mut().for_each(|v| *v *= q_scale),
+        }
+        let mut b = self.vec(d)?;
+        b.iter_mut().for_each(|v| *v *= q_scale);
+        b.resize(2 * d, 0.0);
+        let k = self.tensor(d, d)?;
+        let v = self.tensor(d, d)?;
+        b.extend(self.vec(d)?);
+        Ok(Linear { w: stack(vec![q, k, v], d), b })
+    }
+}
+
+enum Tensor<'a> {
+    F32(Vec<f32>),
+    Int4(Codes<'a>),
+}
+
+impl Tensor<'_> {
+    fn into_f32(self) -> Vec<f32> {
+        match self {
+            Tensor::F32(v) => v,
+            Tensor::Int4(c) => (0..c.rows * c.cols).map(|i| (((c.packed[i / 2] >> (4 * (i % 2))) & 15) as f32 - 8.0) * c.scales[i / c.group]).collect(),
+        }
+    }
+}
+
+/// Matrices of `cols` columns, one below the other, as a layer's weights: 4-bit if all are and the kernels can hold
+/// them so, else f32.
+fn stack(tensors: Vec<Tensor>, cols: usize) -> Weight {
+    let mut codes = Vec::new();
+    let mut dense = Vec::new();
+    for t in tensors {
+        match t {
+            Tensor::Int4(c) if dense.is_empty() => codes.push(c),
+            t => {
+                codes.drain(..).for_each(|c| dense.extend(Tensor::Int4(c).into_f32()));
+                dense.extend(t.into_f32());
+            }
+        }
+    }
+    if dense.is_empty() {
+        if let Some(w) = Int4::new(&codes) {
+            return Weight::Int4(w);
+        }
+        codes.into_iter().for_each(|c| dense.extend(Tensor::Int4(c).into_f32()));
+    }
+    Weight::F32(Packed::from_rows(&dense, dense.len() / cols, cols))
 }
 
 fn f16_to_f32(h: u16) -> f32 {
@@ -213,34 +256,25 @@ impl Model {
         }
         let sisters = resolve_sisters(&langs, &sister_names);
         let mel_filters = Packed::from_rows(&r.f32s(n_mels * N_BINS)?, n_mels, N_BINS); // n_mels <= 1024: no overflow
-        let conv1 = r.packed(d, n_mels * 3)?;
-        let conv1_b = r.vec(d)?;
-        let conv2 = r.packed(d, d * 3)?;
-        let conv2_b = r.vec(d)?;
+        let conv1 = r.linear(d, n_mels * 3)?;
+        let conv2 = r.linear(d, d * 3)?;
+        let q_scale = 1.0 / ((d / heads) as f32).sqrt();
         let mut layers = Vec::with_capacity(n_layers);
         for &f in &ffn {
             layers.push(Layer {
                 ln1: (r.vec(d)?, r.vec(d)?),
-                q: r.packed(d, d)?,
-                q_b: r.vec(d)?,
-                k: r.packed(d, d)?,
-                v: r.packed(d, d)?,
-                v_b: r.vec(d)?,
-                o: r.packed(d, d)?,
-                o_b: r.vec(d)?,
+                qkv: r.qkv(d, q_scale)?,
+                o: r.linear(d, d)?,
                 ln2: (r.vec(d)?, r.vec(d)?),
-                fc1: r.packed(f, d)?,
-                fc1_b: r.vec(f)?,
-                fc2: r.packed(d, f)?,
-                fc2_b: r.vec(d)?,
+                fc1: r.linear(f, d)?,
+                fc2: r.linear(d, f)?,
             });
         }
         let ln_out = (r.vec(d)?, r.vec(d)?);
         let pool = r.mat(1, d)?;
         let pool_b = r.vec(1)?;
         let norm = (r.vec(d)?, r.vec(d)?);
-        let head = r.packed(n_langs, d)?;
-        let head_b = r.vec(n_langs)?;
+        let head = r.linear(n_langs, d)?;
         if r.pos != buf.len() {
             return Err("trailing bytes in model file");
         }
@@ -254,16 +288,13 @@ impl Model {
             spectrum: Spectrum::new(),
             pos: sinusoids(MAX_POS, d),
             conv1,
-            conv1_b,
             conv2,
-            conv2_b,
             layers,
             ln_out,
             pool,
             pool_b,
             norm,
             head,
-            head_b,
         })
     }
 
@@ -401,14 +432,15 @@ impl Model {
 
     fn classify(&self, mel: &[f32], frames: usize, valid: usize) -> Vec<f32> {
         let d = self.d;
+        let s = &mut Scratch::default();
         // conv1 (k=3, pad 1) + GELU, as a matmul over [mel channel][tap] columns
         let col = im2col(mel, frames, self.n_mels, frames, 1);
-        let mut h = gemm(&col, frames, &self.conv1, Some(&self.conv1_b));
+        let mut h = self.conv1.apply(&col, frames, s);
         gelu_inplace(&mut h);
         // conv2 (k=3, stride 2, pad 1) + GELU + positions
         let t = frames / 2;
         let col = im2col(&h, frames, d, t, 2);
-        let mut x = gemm(&col, t, &self.conv2, Some(&self.conv2_b));
+        let mut x = self.conv2.apply(&col, t, s);
         gelu_inplace(&mut x);
         for (v, p) in x.iter_mut().zip(&self.pos) {
             *v += p;
@@ -416,7 +448,7 @@ impl Model {
         for (i, layer) in self.layers.iter().enumerate() {
             // pooling reads only the first `valid` frames: the last layer computes just those rows
             let rows = if i + 1 == self.layers.len() { valid } else { t };
-            x = self.layer(&x, t, rows, layer);
+            x = self.layer(x, t, rows, layer, s);
         }
         layer_norm_inplace(&mut x, d, &self.ln_out.0, &self.ln_out.1);
 
@@ -429,52 +461,32 @@ impl Model {
             pooled.iter_mut().zip(r).for_each(|(p, v)| *p += w * v);
         }
         layer_norm_inplace(&mut pooled, d, &self.norm.0, &self.norm.1);
-        let mut probs = gemm(&pooled, 1, &self.head, Some(&self.head_b));
+        let mut probs = self.head.apply(&pooled, 1, s);
         softmax_inplace(&mut probs);
         probs
     }
 
     /// Pre-LN transformer layer (Whisper encoder) over x (t x d). Returns the first `rows` output
     /// rows only (all t rows still serve as keys/values).
-    fn layer(&self, x: &[f32], t: usize, rows: usize, l: &Layer) -> Vec<f32> {
+    fn layer(&self, mut x: Vec<f32>, t: usize, rows: usize, l: &Layer, s: &mut Scratch) -> Vec<f32> {
         let (d, heads) = (self.d, self.heads);
         let dh = d / heads;
-        let mut h = x.to_vec();
-        layer_norm_inplace(&mut h, d, &l.ln1.0, &l.ln1.1);
-        let mut q = gemm(&h, rows, &l.q, Some(&l.q_b));
-        let scale = 1.0 / (dh as f32).sqrt();
-        q.iter_mut().for_each(|v| *v *= scale);
-        let k = gemm(&h, t, &l.k, None);
-        let v = gemm(&h, t, &l.v, Some(&l.v_b));
-
-        let mut ctx = vec![0.0; rows * d];
-        let (mut qh, mut kh, mut vh) = (vec![0.0; rows * dh], vec![0.0; t * dh], vec![0.0; t * dh]);
-        for hd in 0..heads {
-            let cols = hd * dh..(hd + 1) * dh;
-            for i in 0..t {
-                kh[i * dh..(i + 1) * dh].copy_from_slice(&k[i * d..][cols.clone()]);
-                vh[i * dh..(i + 1) * dh].copy_from_slice(&v[i * d..][cols.clone()]);
-            }
-            for i in 0..rows {
-                qh[i * dh..(i + 1) * dh].copy_from_slice(&q[i * d..][cols.clone()]);
-            }
-            let mut att = gemm(&qh, rows, &Packed::from_rows(&kh, t, dh), None);
-            att.chunks_exact_mut(t).for_each(softmax_inplace);
-            let out = gemm(&att, rows, &Packed::from_cols(&vh, t, dh), None);
-            for i in 0..rows {
-                ctx[i * d..][cols.clone()].copy_from_slice(&out[i * dh..(i + 1) * dh]);
-            }
-        }
-        let mut x: Vec<f32> = x[..rows * d].to_vec();
-        let o = gemm(&ctx, rows, &l.o, Some(&l.o_b));
-        x.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
-
         let mut h = x.clone();
+        layer_norm_inplace(&mut h, d, &l.ln1.0, &l.ln1.1);
+        let qkv = l.qkv.apply(&h, t, s);
+        h.truncate(rows * d);
+        for c in (0..heads).map(|hd| hd * dh) {
+            attend(&qkv, 3 * d, [c, d + c, 2 * d + c], t, rows, dh, &mut h, d, c, s);
+        }
+        drop(qkv);
+        x.truncate(rows * d);
+        x.iter_mut().zip(l.o.apply(&h, rows, s)).for_each(|(a, b)| *a += b);
+
+        h.copy_from_slice(&x);
         layer_norm_inplace(&mut h, d, &l.ln2.0, &l.ln2.1);
-        let mut f = gemm(&h, rows, &l.fc1, Some(&l.fc1_b));
+        let mut f = l.fc1.apply(&h, rows, s);
         gelu_inplace(&mut f);
-        let o = gemm(&f, rows, &l.fc2, Some(&l.fc2_b));
-        x.iter_mut().zip(&o).for_each(|(a, b)| *a += b);
+        x.iter_mut().zip(l.fc2.apply(&f, rows, s)).for_each(|(a, b)| *a += b);
         x
     }
 }
