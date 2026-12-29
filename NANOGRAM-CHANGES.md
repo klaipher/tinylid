@@ -11,6 +11,12 @@ fork's `main` follows upstream's and carries none of our code. History: [CHANGEL
 `TMessagesProj/jni/tinylid` (`prebuild/build_rust_bundle.sh`). Manifest:
 `shared-libraries.json` in klaipher/nanogram-deps (`kind: fork`, branch `nanogram`).
 
+### The C header states buffer lengths and lifetimes (2026-12-29)
+
+Annotations for Clang and the Swift importer (`counted_by`, `noescape`, nullability), empty for other compilers; no code or ABI change. A host in Swift gets
+bounds-checked `Span` calls instead of pointer and length pairs. `tinylid_log_mel` returns -1 for a model whose number of mel bins is
+not 80, because the caller's buffer is sized for 80 * 3000 floats.
+
 ### 4-bit weights in memory and faster kernels
 - What: weights stay in 4 bits after loading (upstream widens them to f32: 34 MB; now 5.7 MB with Accelerate, 5.3
   without). With `accelerate` a matrix is widened into one reused buffer per product. Elsewhere on aarch64 the products

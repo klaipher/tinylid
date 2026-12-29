@@ -149,11 +149,15 @@ pub unsafe extern "C" fn tinylid_restrict(h: *const Handle, probs: *const f32, l
     0
 }
 
-/// Whisper log-mel (n_mels x 3000, channel-major) of the first 30 s, for running Ear-style models.
+/// Whisper log-mel (80 x 3000, channel-major) of the first 30 s, for running Ear-style models. A model with another
+/// number of mel bins is refused: the header promises the host exactly 80 * 3000 floats.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_log_mel(h: *const Handle, audio: *const f32, n: usize, sample_rate: u32, out: *mut f32) -> i32 {
     let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
     if audio.is_null() || out.is_null() || !(sample_rate == crate::SAMPLE_RATE || crate::RATES.contains(&sample_rate)) {
+        return -1;
+    }
+    if h.model.n_mels != 80 {
         return -1;
     }
     let audio = unsafe { core::slice::from_raw_parts(audio, n) };

@@ -10,6 +10,12 @@ head commit when the app repositories pin them. Commits that change only these t
 
 ## Unreleased
 
+- 2026-12-29, r1230: the C header says how long each buffer is, which pointers may be NULL and which are not kept after the
+  call (`counted_by`, nullability, `noescape`, for Clang only; nothing for other compilers). Swift 6.4 then offers bounds-checked
+  `Span` calls. No code or ABI change.
+- 2026-12-29, r1230: `tinylid_log_mel` refuses a model whose number of mel bins is not 80. It wrote n_mels * 3000 floats into a
+  buffer the header sizes for 80 * 3000, so a file with more bins would have written past it. No app calls it.
+
 ### Cheaper passes, a quarter of the memory (r1230/port)
 
 Source: branch `r1230/port` from 4dd2ba3. Owner decision 2026-12-29: we stay on our own crate and carry over, one by
