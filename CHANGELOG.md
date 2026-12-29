@@ -27,6 +27,8 @@ Karaush, GPL). Header, exports, features and model file are unchanged. Not pinne
 - 31b03a5 aarch64 without Accelerate (Android): integer products, the kernel picked at run time (`Kernel`: smmla, sdot,
   plain NEON mla from our tinyasr e988aa2), the weights laid out for it at load; x86-64 and 32-bit ARM stay on f32.
 - 12786e6 The same builds: attention in int8 from 128 frames (2.5 s) on, 256 rows at a time.
+- Review: a model file with an empty layer or no languages is refused at load ("bad model header"). 7e28415 panicked on
+  it, at load or in the first pass; 4dd2ba3 loaded a file without languages and answered with nothing.
 
 M4, against 4dd2ba3, medians of alternated runs, 3 clips: CPU cycles of a pass at 1 / 2 / 3 / 5 / 30 s, a load, the
 loaded model (before 34 MB). "v10" is tinyasr 10 with our changes.
@@ -52,7 +54,7 @@ Left out: x86-64 and wasm kernels (no app runs them), the kernels for one or two
 integer kernels for 32-bit ARM (no toolchain here to build or run them; it stays on the f32 NEON kernel), the SME kernel
 (Accelerate uses the same unit), the buffer pool (at most 3 % of a 1 s pass), and v10's interface.
 
-Tests: 12 with `accelerate`, 13 without, release and debug, also with `threads`; on x86-64 under Rosetta. Every kernel
+Tests: 13 with `accelerate`, 14 without, release and debug, also with `threads`; on x86-64 under Rosetta. Every kernel
 the CPU has is compared bit for bit with a plain integer product; 32-bit ARM not built.
 
 ### Host classifier per call

@@ -235,11 +235,12 @@ impl Model {
             return Err("not a tinylid v1 model file");
         }
         let (n_mels, d, heads, n_layers, n_langs) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-        if heads == 0 || d % heads != 0 || d % 2 != 0 || n_layers > 64 || !(1..=1024).contains(&n_mels) || d > 8192 || n_langs > 4096 {
+        // no empty layers: the kernels need at least one row and one column
+        if d == 0 || n_langs == 0 || heads == 0 || d % heads != 0 || d % 2 != 0 || n_layers > 64 || !(1..=1024).contains(&n_mels) || d > 8192 || n_langs > 4096 {
             return Err("bad model header");
         }
         let ffn = (0..n_layers).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
-        if ffn.iter().any(|&f| f > 65536) {
+        if ffn.iter().any(|&f| !(1..=65536).contains(&f)) {
             return Err("bad model header");
         }
         // A code may carry its close languages after a NUL ("uk\0ru"): older runtimes hand codes out NUL-terminated
@@ -681,6 +682,40 @@ fn restrict_probs(langs: &[String], sisters: &[Vec<usize>], probs: &[f32], allow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A model file with one layer and f32 tensors, or, with `int4`, empty 4-bit ones where a tensor has no values.
+    fn file(d: usize, ffn: usize, langs: usize, int4: bool) -> Vec<u8> {
+        let mut o = b"TLID".to_vec();
+        let words = |o: &mut Vec<u8>, w: &[usize]| w.iter().for_each(|&v| o.extend((v as u32).to_le_bytes()));
+        words(&mut o, &[1, 1, d, 1, 1, langs, ffn]);
+        (0..langs).for_each(|_| o.extend([1, b'a']));
+        o.extend(vec![0; N_BINS * 4]);
+        let layer = [(d, 1), (d, 1), (d, d), (d, 1), (d, d), (d, d), (d, 1), (d, d), (d, 1), (d, 1), (d, 1), (ffn, d), (ffn, 1), (d, ffn), (d, 1)];
+        let conv = [(d, 3), (d, 1), (d, 3 * d), (d, 1)];
+        let end = [(d, 1), (d, 1), (1, d), (1, 1), (d, 1), (d, 1), (langs, d), (langs, 1)];
+        for (rows, cols) in conv.into_iter().chain(layer).chain(end) {
+            let empty4 = int4 && rows * cols == 0;
+            o.push(empty4 as u8);
+            words(&mut o, &[rows, cols]);
+            if empty4 {
+                words(&mut o, &[32]);
+            }
+            o.extend(vec![0; rows * cols * 4]);
+        }
+        o
+    }
+
+    /// A file whose tensors all fit its header, but with nothing in some of them: an error, not a panic (it would take
+    /// the app down), at load.
+    #[test]
+    fn empty_layers_are_refused() {
+        assert_eq!(Model::from_bytes(&file(4, 8, 3, false)).map(|m| m.predict(&[0.0; 700], Mode::Fast).len()), Ok(3));
+        for int4 in [false, true] {
+            for (d, ffn, langs) in [(0, 8, 3), (4, 0, 3), (4, 8, 0), (0, 0, 0)] {
+                assert_eq!(Model::from_bytes(&file(d, ffn, langs, int4)).err(), Some("bad model header"), "d {d}, ffn {ffn}, {langs} languages");
+            }
+        }
+    }
 
     #[test]
     fn positions_are_the_sinusoids() {
