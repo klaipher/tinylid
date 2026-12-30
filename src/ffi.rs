@@ -275,37 +275,58 @@ mod tests {
     fn the_c_interface() {
         let file = crate::tests::file(4, 8, 3, false);
         let none = core::ptr::null::<f32>();
-        unsafe {
-            assert!(tinylid_load(core::ptr::null(), 1).is_null());
-            assert!(tinylid_load(file.as_ptr(), 3).is_null());
-            assert!(tinylid_load(file.as_ptr(), usize::MAX).is_null());
-            let h = tinylid_load(file.as_ptr(), file.len());
-            assert!(!h.is_null());
-            assert_eq!(tinylid_num_languages(h), 3);
-            assert_eq!(tinylid_num_languages(core::ptr::null()), 0);
-            assert_eq!(*tinylid_language(h, 0), b'a');
-            assert!(tinylid_language(h, 3).is_null());
-            let audio = [0f32; 700];
-            let mut probs = [0f32; 3];
-            let out = probs.as_mut_ptr();
-            assert_eq!(tinylid_predict(h, audio.as_ptr(), audio.len(), 1, 0, out), -1); // no such rate
-            assert_eq!(tinylid_predict(h, none, 700, crate::SAMPLE_RATE, 0, out), -1);
-            assert_eq!(tinylid_predict(core::ptr::null(), audio.as_ptr(), 700, crate::SAMPLE_RATE, 0, out), -1);
-            assert_eq!(tinylid_predict_with(h, audio.as_ptr(), 700, crate::SAMPLE_RATE, 0, None, core::ptr::null_mut(), core::ptr::null_mut()), -1);
-            // a whole pass is too slow under Miri (30 s of features)
-            if cfg!(not(miri)) {
-                assert_eq!(tinylid_predict(h, audio.as_ptr(), audio.len(), crate::SAMPLE_RATE, 0, out), 0);
-                assert_eq!(tinylid_predict_with(h, audio.as_ptr(), audio.len(), crate::SAMPLE_RATE, 1, None, core::ptr::null_mut(), out), 0);
-            }
-            let given = [0.5f32, 0.25, 0.25];
-            let mut kept = [0f32; 3];
-            assert_eq!(tinylid_restrict(h, given.as_ptr(), c"a".as_ptr(), kept.as_mut_ptr()), 0);
-            assert_eq!(tinylid_restrict(h, given.as_ptr(), core::ptr::null(), kept.as_mut_ptr()), 0);
-            assert_eq!(tinylid_restrict(h, none, core::ptr::null(), kept.as_mut_ptr()), -1);
-            assert_eq!(tinylid_restrict(h, given.as_ptr(), core::ptr::null(), core::ptr::null_mut()), -1);
-            assert_eq!(tinylid_log_mel(h, audio.as_ptr(), 700, crate::SAMPLE_RATE, core::ptr::null_mut()), -1);
-            tinylid_free(h);
-            tinylid_free(core::ptr::null_mut());
+        // SAFETY: NULL, or live values of this test with their lengths (or lengths the call must refuse before reading); a handle is live or NULL.
+        assert!(unsafe { tinylid_load(core::ptr::null(), 1) }.is_null());
+        // SAFETY: as above.
+        assert!(unsafe { tinylid_load(file.as_ptr(), 3) }.is_null());
+        // SAFETY: as above.
+        assert!(unsafe { tinylid_load(file.as_ptr(), usize::MAX) }.is_null());
+        // SAFETY: as above.
+        let h = unsafe { tinylid_load(file.as_ptr(), file.len()) };
+        assert!(!h.is_null());
+        // SAFETY: as above.
+        assert_eq!(unsafe { tinylid_num_languages(h) }, 3);
+        // SAFETY: as above.
+        assert_eq!(unsafe { tinylid_num_languages(core::ptr::null()) }, 0);
+        // SAFETY: as above.
+        let first = unsafe { tinylid_language(h, 0) };
+        // SAFETY: a name of the live handle, NUL-terminated, so it has a first byte.
+        assert_eq!(unsafe { *first }, b'a');
+        // SAFETY: as above.
+        assert!(unsafe { tinylid_language(h, 3) }.is_null());
+        let audio = [0f32; 700];
+        let mut probs = [0f32; 3];
+        let out = probs.as_mut_ptr();
+        // SAFETY: as above.
+        assert_eq!(unsafe { tinylid_predict(h, audio.as_ptr(), audio.len(), 1, 0, out) }, -1); // no such rate
+        // SAFETY: as above.
+        assert_eq!(unsafe { tinylid_predict(h, none, 700, crate::SAMPLE_RATE, 0, out) }, -1);
+        // SAFETY: as above.
+        assert_eq!(unsafe { tinylid_predict(core::ptr::null(), audio.as_ptr(), 700, crate::SAMPLE_RATE, 0, out) }, -1);
+        // SAFETY: as above.
+        assert_eq!(unsafe { tinylid_predict_with(h, audio.as_ptr(), 700, crate::SAMPLE_RATE, 0, None, core::ptr::null_mut(), core::ptr::null_mut()) }, -1);
+        // a whole pass is too slow under Miri (30 s of features)
+        if cfg!(not(miri)) {
+            // SAFETY: as above.
+            assert_eq!(unsafe { tinylid_predict(h, audio.as_ptr(), audio.len(), crate::SAMPLE_RATE, 0, out) }, 0);
+            // SAFETY: as above.
+            assert_eq!(unsafe { tinylid_predict_with(h, audio.as_ptr(), audio.len(), crate::SAMPLE_RATE, 1, None, core::ptr::null_mut(), out) }, 0);
         }
+        let given = [0.5f32, 0.25, 0.25];
+        let mut kept = [0f32; 3];
+        // SAFETY: as above.
+        assert_eq!(unsafe { tinylid_restrict(h, given.as_ptr(), c"a".as_ptr(), kept.as_mut_ptr()) }, 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { tinylid_restrict(h, given.as_ptr(), core::ptr::null(), kept.as_mut_ptr()) }, 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { tinylid_restrict(h, none, core::ptr::null(), kept.as_mut_ptr()) }, -1);
+        // SAFETY: as above.
+        assert_eq!(unsafe { tinylid_restrict(h, given.as_ptr(), core::ptr::null(), core::ptr::null_mut()) }, -1);
+        // SAFETY: as above.
+        assert_eq!(unsafe { tinylid_log_mel(h, audio.as_ptr(), 700, crate::SAMPLE_RATE, core::ptr::null_mut()) }, -1);
+        // SAFETY: as above.
+        unsafe { tinylid_free(h) };
+        // SAFETY: as above.
+        unsafe { tinylid_free(core::ptr::null_mut()) };
     }
 }
