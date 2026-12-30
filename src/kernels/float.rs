@@ -137,7 +137,7 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
 /// ARMv7 NEON version: R x 16 accumulators in q registers (R <= 2: 8 accumulators + 4 panel vectors + 2 broadcasts = 14 of 16 q registers).
 #[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux")))]
 #[inline(always)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block)] // one intrinsic sequence, one SAFETY
 fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
     const { assert!(NR == 16 && (R == 1 || R == 2)) };
     assert!(a.len() >= R * k && panel.len() >= k * NR);
@@ -220,7 +220,7 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
 /// NEON version: R x 16 accumulators in q registers, fused multiply-add (fmla by element).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-#[allow(unsafe_code)]
+#[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block)] // one intrinsic sequence, one SAFETY
 fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
     use core::arch::aarch64::{float32x4_t, vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
     const { assert!(NR == 16) };

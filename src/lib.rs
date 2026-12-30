@@ -18,16 +18,13 @@
 #![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
 #![deny(unsafe_code)]
 // What is unsafe says why, one operation at a time (the vector kernels excepted, `mod kernels`).
-#![cfg_attr(not(test), deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block))]
+#![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
 
 extern crate alloc;
 
 mod compat;
 #[cfg(any(feature = "c-api", feature = "wasm"))]
 mod ffi;
-// The kernels' blocks hold whole intrinsic sequences under one SAFETY comment that states the bounds of all of them; a
-// block per load and store would say the same thing over again in the hot loops.
-#[allow(clippy::multiple_unsafe_ops_per_block)]
 mod kernels;
 #[cfg(all(not(feature = "std"), feature = "c-api", not(target_arch = "wasm32"), not(test)))]
 mod no_std_runtime;

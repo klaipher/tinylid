@@ -47,7 +47,7 @@ pub fn softmax_inplace(x: &mut [f32]) {
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    #[allow(unsafe_code, clippy::approx_constant)]
+    #[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block, clippy::approx_constant)] // one intrinsic sequence, one SAFETY
     // SAFETY: NEON is mandatory on aarch64; all accesses are within x's bounds.
     unsafe {
         use core::arch::aarch64::*;
@@ -173,7 +173,7 @@ pub fn softmax_inplace(x: &mut [f32]) {
 /// Exact GELU in place, vectorized on aarch64 (4 vectors in lockstep): 0.5 x (1 + erf(x / sqrt 2)).
 pub fn gelu_inplace(x: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
-    #[allow(unsafe_code, clippy::approx_constant)]
+    #[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block, clippy::approx_constant)] // one intrinsic sequence, one SAFETY
     // SAFETY: NEON is mandatory on aarch64; all accesses are within x's bounds.
     unsafe {
         use core::arch::aarch64::*;
@@ -295,7 +295,7 @@ pub fn layer_norm_inplace(x: &mut [f32], d: usize, w: &[f32], b: &[f32]) {
     assert!(w.len() == d && b.len() == d);
     let inv_d = 1.0 / d as f32;
     #[cfg(target_arch = "aarch64")]
-    #[allow(unsafe_code)]
+    #[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block)] // one intrinsic sequence, one SAFETY
     // SAFETY: NEON is mandatory on aarch64; every row has length d == w.len() == b.len().
     unsafe {
         use core::arch::aarch64::*;

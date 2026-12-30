@@ -272,7 +272,6 @@ mod tests {
 
     /// Every entry point as C calls it, with a small model and with what C can get wrong (Miri runs this).
     #[test]
-    #[allow(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
     fn the_c_interface() {
         let file = crate::tests::file(4, 8, 3, false);
         let none = core::ptr::null::<f32>();
