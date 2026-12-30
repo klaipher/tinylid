@@ -11,6 +11,12 @@ fork's `main` follows upstream's and carries none of our code. History: [CHANGEL
 `TMessagesProj/jni/tinylid` (`prebuild/build_rust_bundle.sh`). Manifest:
 `shared-libraries.json` in klaipher/nanogram-deps (`kind: fork`, branch `nanogram`).
 
+### Kernels over checked tables (2026-12-30)
+- What: the NEON, float and math kernels are safe `target_feature` functions that load arrays from tables checked once. Same
+  results bit for bit.
+- Where: the kernel modules, `src/ffi.rs`.
+- Upstream: yes, but a merge that changes a kernel needs the new form taken by hand; compare the output hashes.
+
 ### C API argument checks and unsafe lints (2026-12-30)
 - What: misaligned pointers and impossible lengths are refused (test `bad_arrays_are_refused*`); `unsafe_op_in_unsafe_fn`,
   `clippy::undocumented_unsafe_blocks` and `clippy::multiple_unsafe_ops_per_block` at deny outside tests.

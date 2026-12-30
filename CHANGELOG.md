@@ -10,6 +10,9 @@ head commit when the app repositories pin them. Commits that change only these t
 
 ## Unreleased
 
+- 2026-12-30: the NEON, float and math kernels are safe `target_feature` functions over tables whose bounds are checked once
+  (30389db, a290bd4). Same results bit for bit; NEON products of one or two rows take 10-12% less time. Output buffers of the
+  C API may be uninitialised memory (9dc21d2).
 - 2026-12-30: `unsafe_code` is forbidden in the pure modules; integer arithmetic is denied in the reader of model
   files, which now checks or saturates. Output slices of the C API come from one checked helper. New test of every
   C entry point. Same output.
