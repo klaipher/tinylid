@@ -19,6 +19,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 use crate::{Mode, Model};
 
@@ -51,13 +52,13 @@ unsafe fn values<'a, T>(p: *const T, n: usize) -> Option<&'a [T]> {
     array(p, n).then(|| unsafe { core::slice::from_raw_parts(p, n) })
 }
 
-/// `values` for memory the caller lets us write.
+/// `values` for memory the caller lets us write, which may be fresh.
 ///
 /// # Safety
 /// A non-null, aligned `p` has room for `n` values that nothing else touches while the reference lives.
-unsafe fn values_mut<'a, T>(p: *mut T, n: usize) -> Option<&'a mut [T]> {
+unsafe fn room<'a, T>(p: *mut T, n: usize) -> Option<&'a mut [MaybeUninit<T>]> {
     // SAFETY: not null, aligned and in bounds of an array (`array`); writable by the caller's contract.
-    array(p, n).then(|| unsafe { core::slice::from_raw_parts_mut(p, n) })
+    array(p, n).then(|| unsafe { core::slice::from_raw_parts_mut(p.cast(), n) })
 }
 
 /// Copies `from` to the `from.len()` values at `p`; false where `array` refuses.
@@ -66,8 +67,8 @@ unsafe fn values_mut<'a, T>(p: *mut T, n: usize) -> Option<&'a mut [T]> {
 /// A non-null, aligned `p` has room for `from.len()` values that nothing else touches during the call.
 unsafe fn give(p: *mut f32, from: &[f32]) -> bool {
     // SAFETY: room for them by the caller's contract.
-    let Some(out) = (unsafe { values_mut(p, from.len()) }) else { return false };
-    out.copy_from_slice(from);
+    let Some(out) = (unsafe { room(p, from.len()) }) else { return false };
+    out.write_copy_of_slice(from);
     true
 }
 
