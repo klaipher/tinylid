@@ -41,113 +41,104 @@ pub fn ln(x: f32) -> f32 {
     e as f32 * core::f32::consts::LN_2 + s * p
 }
 
+/// Steps on 16 values (4 vectors) in lockstep: with one vector at a time the CPU waits for each multiply-add before the
+/// next.
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    pub use super::super::reg::{f32x16 as load, put_f32x16 as store};
+    use core::arch::aarch64::*;
+    use core::array::from_fn;
+
+    /// 16 values.
+    pub type V = [float32x4_t; 4];
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn all(v: f32) -> float32x4_t {
+        vdupq_n_f32(v)
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn sum(v: V) -> f32 {
+        vaddvq_f32(vaddq_f32(vaddq_f32(v[0], v[1]), vaddq_f32(v[2], v[3])))
+    }
+
+    /// A polynomial in x: `top`, then the coefficients of the lower powers down to the constant.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn poly<const N: usize>(x: V, top: f32, rest: &'static [f32; N]) -> V {
+        let mut p = [all(top); 4];
+        for k in rest {
+            let k = all(*k);
+            for i in 0..4 {
+                p[i] = vfmaq_f32(k, p[i], x[i]);
+            }
+        }
+        p
+    }
+
+    /// 2^t for t <= 126, from -126 up (less counts as -126), as `exp`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    #[allow(clippy::approx_constant)] // polynomial coefficients, not ln 2
+    pub fn pow2(t: V) -> V {
+        let t: V = from_fn(|i| vmaxq_f32(t[i], all(-126.0)));
+        let n: V = from_fn(|i| vrndmq_f32(t[i]));
+        let p = poly(from_fn(|i| vsubq_f32(t[i], n[i])), 0.001_333_355, &[0.009_618_129, 0.055_504_11, 0.240_226_5, 0.693_147_2, 1.0]);
+        from_fn(|i| vmulq_f32(vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(n[i]), vdupq_n_s32(127)))), p[i]))
+    }
+}
+
 /// In-place softmax over `x`, vectorized on aarch64 (4 vectors in lockstep).
 pub fn softmax_inplace(x: &mut [f32]) {
     if x.is_empty() {
         return;
     }
     #[cfg(target_arch = "aarch64")]
-    #[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block, clippy::approx_constant)] // one intrinsic sequence, one SAFETY
-    // SAFETY: NEON is mandatory on aarch64; all accesses are within x's bounds.
-    unsafe {
+    #[allow(unsafe_code)]
+    {
         use core::arch::aarch64::*;
-        let n = x.len();
-        let n16 = n / 16 * 16;
-        let ptr = x.as_mut_ptr();
-        // 1. max
-        let mut m0 = vdupq_n_f32(f32::MIN);
-        let mut m1 = m0;
-        let mut m2 = m0;
-        let mut m3 = m0;
-        let mut p = ptr;
-        let end16 = ptr.add(n16);
-        while p < end16 {
-            m0 = vmaxq_f32(m0, vld1q_f32(p));
-            m1 = vmaxq_f32(m1, vld1q_f32(p.add(4)));
-            m2 = vmaxq_f32(m2, vld1q_f32(p.add(8)));
-            m3 = vmaxq_f32(m3, vld1q_f32(p.add(12)));
-            p = p.add(16);
-        }
-        let mut max = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
-        for &v in &x[n16..] {
-            if v > max {
-                max = v;
+        use core::array::from_fn;
+        use neon::{V, all, load, pow2, store, sum};
+        #[target_feature(enable = "neon")]
+        fn run(x: &mut [f32]) {
+            let (blocks, rest) = x.as_chunks_mut::<16>();
+            // 1. max
+            let mut m = [all(f32::MIN); 4];
+            for c in blocks.iter() {
+                let v = load(c);
+                m = from_fn(|i| vmaxq_f32(m[i], v[i]));
+            }
+            let max = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m[0], m[1]), vmaxq_f32(m[2], m[3])));
+            let max = rest.iter().fold(max, |m, &v| if v > m { v } else { m });
+            // 2. exp(v - max) and sum
+            let mut s: V = [all(0.0); 4];
+            let all_max = all(max);
+            for c in blocks.iter_mut() {
+                let v = load(c);
+                let e = pow2(from_fn(|i| vmulq_f32(vsubq_f32(v[i], all_max), all(core::f32::consts::LOG2_E))));
+                store(c, &e);
+                s = from_fn(|i| vaddq_f32(s[i], e[i]));
+            }
+            let mut sum = sum(s);
+            for v in rest.iter_mut() {
+                let e = exp(*v - max);
+                *v = e;
+                sum += e;
+            }
+            // 3. normalize
+            let inv = 1.0 / sum;
+            for c in blocks {
+                let v = load(c);
+                store(c, &from_fn(|i| vmulq_f32(v[i], all(inv))));
+            }
+            for v in rest {
+                *v *= inv;
             }
         }
-        // 2. exp(v - max) and sum
-        let f = |v: f32| vdupq_n_f32(v);
-        let v_max = f(max);
-        let v_log2e = f(core::f32::consts::LOG2_E);
-        let v_n126 = f(-126.0);
-        let v_127 = vdupq_n_s32(127);
-        let mut s0 = f(0.0);
-        let mut s1 = s0;
-        let mut s2 = s0;
-        let mut s3 = s0;
-        p = ptr;
-        while p < end16 {
-            let v0 = vsubq_f32(vld1q_f32(p), v_max);
-            let v1 = vsubq_f32(vld1q_f32(p.add(4)), v_max);
-            let v2 = vsubq_f32(vld1q_f32(p.add(8)), v_max);
-            let v3 = vsubq_f32(vld1q_f32(p.add(12)), v_max);
-            let t0 = vmaxq_f32(vmulq_f32(v0, v_log2e), v_n126);
-            let t1 = vmaxq_f32(vmulq_f32(v1, v_log2e), v_n126);
-            let t2 = vmaxq_f32(vmulq_f32(v2, v_log2e), v_n126);
-            let t3 = vmaxq_f32(vmulq_f32(v3, v_log2e), v_n126);
-            let i0 = vrndmq_f32(t0);
-            let i1 = vrndmq_f32(t1);
-            let i2 = vrndmq_f32(t2);
-            let i3 = vrndmq_f32(t3);
-            let fr0 = vsubq_f32(t0, i0);
-            let fr1 = vsubq_f32(t1, i1);
-            let fr2 = vsubq_f32(t2, i2);
-            let fr3 = vsubq_f32(t3, i3);
-            let mut p0 = f(0.001_333_355);
-            let mut p1 = p0;
-            let mut p2 = p0;
-            let mut p3 = p0;
-            for k in [0.009_618_129, 0.055_504_11, 0.240_226_5, 0.693_147_2, 1.0] {
-                let ck = f(k);
-                p0 = vfmaq_f32(ck, p0, fr0);
-                p1 = vfmaq_f32(ck, p1, fr1);
-                p2 = vfmaq_f32(ck, p2, fr2);
-                p3 = vfmaq_f32(ck, p3, fr3);
-            }
-            let e0 = vmulq_f32(vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(i0), v_127))), p0);
-            let e1 = vmulq_f32(vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(i1), v_127))), p1);
-            let e2 = vmulq_f32(vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(i2), v_127))), p2);
-            let e3 = vmulq_f32(vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(i3), v_127))), p3);
-            vst1q_f32(p, e0);
-            vst1q_f32(p.add(4), e1);
-            vst1q_f32(p.add(8), e2);
-            vst1q_f32(p.add(12), e3);
-            s0 = vaddq_f32(s0, e0);
-            s1 = vaddq_f32(s1, e1);
-            s2 = vaddq_f32(s2, e2);
-            s3 = vaddq_f32(s3, e3);
-            p = p.add(16);
-        }
-        let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
-        for v in &mut x[n16..] {
-            let e = exp(*v - max);
-            *v = e;
-            sum += e;
-        }
-        // 3. normalize
-        let inv = 1.0 / sum;
-        let v_inv = f(inv);
-        p = ptr;
-        while p < end16 {
-            vst1q_f32(p, vmulq_f32(vld1q_f32(p), v_inv));
-            vst1q_f32(p.add(4), vmulq_f32(vld1q_f32(p.add(4)), v_inv));
-            vst1q_f32(p.add(8), vmulq_f32(vld1q_f32(p.add(8)), v_inv));
-            vst1q_f32(p.add(12), vmulq_f32(vld1q_f32(p.add(12)), v_inv));
-            p = p.add(16);
-        }
-        for v in &mut x[n16..] {
-            *v *= inv;
-        }
-        return;
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { run(x) }
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -173,121 +164,48 @@ pub fn softmax_inplace(x: &mut [f32]) {
 /// Exact GELU in place, vectorized on aarch64 (4 vectors in lockstep): 0.5 x (1 + erf(x / sqrt 2)).
 pub fn gelu_inplace(x: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
-    #[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block, clippy::approx_constant)] // one intrinsic sequence, one SAFETY
-    // SAFETY: NEON is mandatory on aarch64; all accesses are within x's bounds.
-    unsafe {
+    #[allow(unsafe_code)]
+    {
         use core::arch::aarch64::*;
-        let n = x.len();
-        let n16 = n / 16 * 16;
-        let ptr = x.as_mut_ptr();
-        let f = |v: f32| vdupq_n_f32(v);
-        let v_inv_sqrt2 = f(core::f32::consts::FRAC_1_SQRT_2);
-        let v_p = f(0.327_591_1);
-        let v_one = f(1.0);
-        let v_half = f(0.5);
-        let v_nlog2e = f(-core::f32::consts::LOG2_E);
-        let v_n126 = f(-126.0);
-        let v_127 = vdupq_n_s32(127);
-        let v_sign = vdupq_n_u32(0x8000_0000);
-
-        let mut p = ptr;
-        let end16 = ptr.add(n16);
-        while p < end16 {
-            let x0 = vld1q_f32(p);
-            let x1 = vld1q_f32(p.add(4));
-            let x2 = vld1q_f32(p.add(8));
-            let x3 = vld1q_f32(p.add(12));
-
-            let z0 = vmulq_f32(x0, v_inv_sqrt2);
-            let z1 = vmulq_f32(x1, v_inv_sqrt2);
-            let z2 = vmulq_f32(x2, v_inv_sqrt2);
-            let z3 = vmulq_f32(x3, v_inv_sqrt2);
-
-            let az0 = vabsq_f32(z0);
-            let az1 = vabsq_f32(z1);
-            let az2 = vabsq_f32(z2);
-            let az3 = vabsq_f32(z3);
-
-            let t0 = vdivq_f32(v_one, vfmaq_f32(v_one, v_p, az0));
-            let t1 = vdivq_f32(v_one, vfmaq_f32(v_one, v_p, az1));
-            let t2 = vdivq_f32(v_one, vfmaq_f32(v_one, v_p, az2));
-            let t3 = vdivq_f32(v_one, vfmaq_f32(v_one, v_p, az3));
-
-            // exp(-z^2)
-            let et0 = vmaxq_f32(vmulq_f32(vmulq_f32(z0, z0), v_nlog2e), v_n126);
-            let et1 = vmaxq_f32(vmulq_f32(vmulq_f32(z1, z1), v_nlog2e), v_n126);
-            let et2 = vmaxq_f32(vmulq_f32(vmulq_f32(z2, z2), v_nlog2e), v_n126);
-            let et3 = vmaxq_f32(vmulq_f32(vmulq_f32(z3, z3), v_nlog2e), v_n126);
-            let ei0 = vrndmq_f32(et0);
-            let ei1 = vrndmq_f32(et1);
-            let ei2 = vrndmq_f32(et2);
-            let ei3 = vrndmq_f32(et3);
-            let ef0 = vsubq_f32(et0, ei0);
-            let ef1 = vsubq_f32(et1, ei1);
-            let ef2 = vsubq_f32(et2, ei2);
-            let ef3 = vsubq_f32(et3, ei3);
-            let mut ep0 = f(0.001_333_355);
-            let mut ep1 = ep0;
-            let mut ep2 = ep0;
-            let mut ep3 = ep0;
-            for k in [0.009_618_129, 0.055_504_11, 0.240_226_5, 0.693_147_2, 1.0] {
-                let ck = f(k);
-                ep0 = vfmaq_f32(ck, ep0, ef0);
-                ep1 = vfmaq_f32(ck, ep1, ef1);
-                ep2 = vfmaq_f32(ck, ep2, ef2);
-                ep3 = vfmaq_f32(ck, ep3, ef3);
+        use core::array::from_fn;
+        use neon::{V, all, load, poly, pow2, store};
+        #[target_feature(enable = "neon")]
+        fn run(x: &mut [f32]) {
+            let (blocks, rest) = x.as_chunks_mut::<16>();
+            let one = all(1.0);
+            for c in blocks {
+                let x = load(c);
+                let z: V = from_fn(|i| vmulq_f32(x[i], all(core::f32::consts::FRAC_1_SQRT_2)));
+                let t: V = from_fn(|i| vdivq_f32(one, vfmaq_f32(one, all(0.327_591_1), vabsq_f32(z[i]))));
+                // exp(-z^2)
+                let zz: V = from_fn(|i| vmulq_f32(z[i], z[i]));
+                let e = pow2(from_fn(|i| vmulq_f32(zz[i], all(-core::f32::consts::LOG2_E))));
+                let q = poly(t, 1.061_405_4, &[-1.453_152, 1.421_413_7, -0.284_496_74, 0.254_829_6]);
+                store(c, &from_fn(|i| {
+                    let erf = vfmsq_f32(one, vmulq_f32(t[i], q[i]), e[i]);
+                    // copysign(erf, z) via sign bit of z
+                    let sign = vandq_u32(vreinterpretq_u32_f32(z[i]), vdupq_n_u32(0x8000_0000));
+                    let erf = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(erf), sign));
+                    vmulq_f32(vmulq_f32(all(0.5), x[i]), vaddq_f32(one, erf))
+                }));
             }
-            let e0 = vmulq_f32(vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(ei0), v_127))), ep0);
-            let e1 = vmulq_f32(vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(ei1), v_127))), ep1);
-            let e2 = vmulq_f32(vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(ei2), v_127))), ep2);
-            let e3 = vmulq_f32(vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(ei3), v_127))), ep3);
-
-            // poly(t)
-            let mut q0 = f(1.061_405_4);
-            let mut q1 = q0;
-            let mut q2 = q0;
-            let mut q3 = q0;
-            for k in [-1.453_152, 1.421_413_7, -0.284_496_74, 0.254_829_6] {
-                let ck = f(k);
-                q0 = vfmaq_f32(ck, q0, t0);
-                q1 = vfmaq_f32(ck, q1, t1);
-                q2 = vfmaq_f32(ck, q2, t2);
-                q3 = vfmaq_f32(ck, q3, t3);
-            }
-            let erf0 = vfmsq_f32(v_one, vmulq_f32(t0, q0), e0);
-            let erf1 = vfmsq_f32(v_one, vmulq_f32(t1, q1), e1);
-            let erf2 = vfmsq_f32(v_one, vmulq_f32(t2, q2), e2);
-            let erf3 = vfmsq_f32(v_one, vmulq_f32(t3, q3), e3);
-
-            // copysign(erf, z) via sign bit of z
-            let s0 = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(erf0), vandq_u32(vreinterpretq_u32_f32(z0), v_sign)));
-            let s1 = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(erf1), vandq_u32(vreinterpretq_u32_f32(z1), v_sign)));
-            let s2 = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(erf2), vandq_u32(vreinterpretq_u32_f32(z2), v_sign)));
-            let s3 = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(erf3), vandq_u32(vreinterpretq_u32_f32(z3), v_sign)));
-
-            vst1q_f32(p, vmulq_f32(vmulq_f32(v_half, x0), vaddq_f32(v_one, s0)));
-            vst1q_f32(p.add(4), vmulq_f32(vmulq_f32(v_half, x1), vaddq_f32(v_one, s1)));
-            vst1q_f32(p.add(8), vmulq_f32(vmulq_f32(v_half, x2), vaddq_f32(v_one, s2)));
-            vst1q_f32(p.add(12), vmulq_f32(vmulq_f32(v_half, x3), vaddq_f32(v_one, s3)));
-            p = p.add(16);
+            rest.iter_mut().for_each(|v| *v = gelu(*v));
         }
-        for v in &mut x[n16..] {
-            let z = *v * core::f32::consts::FRAC_1_SQRT_2;
-            let t = 1.0 / (1.0 + 0.327_591_1 * z.abs());
-            let poly = t * (0.254_829_6 + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152 + t * 1.061_405_4))));
-            let erf = 1.0 - poly * exp(-z * z);
-            *v = 0.5 * *v * (1.0 + if z < 0.0 { -erf } else { erf });
-        }
-        return;
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { run(x) }
     }
     #[cfg(not(target_arch = "aarch64"))]
-    for v in x.iter_mut() {
-        let z = *v * core::f32::consts::FRAC_1_SQRT_2;
-        let t = 1.0 / (1.0 + 0.327_591_1 * z.abs());
-        let poly = t * (0.254_829_6 + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152 + t * 1.061_405_4))));
-        let erf = 1.0 - poly * exp(-z * z);
-        *v = 0.5 * *v * (1.0 + if z < 0.0 { -erf } else { erf });
-    }
+    x.iter_mut().for_each(|v| *v = gelu(*v));
+}
+
+/// GELU of one value.
+#[inline(always)]
+fn gelu(v: f32) -> f32 {
+    let z = v * core::f32::consts::FRAC_1_SQRT_2;
+    let t = 1.0 / (1.0 + 0.327_591_1 * z.abs());
+    let poly = t * (0.254_829_6 + t * (-0.284_496_74 + t * (1.421_413_7 + t * (-1.453_152 + t * 1.061_405_4))));
+    let erf = 1.0 - poly * exp(-z * z);
+    0.5 * v * (1.0 + if z < 0.0 { -erf } else { erf })
 }
 
 /// LayerNorm (eps 1e-5) over each row of length `d` in `x`, vectorized on aarch64.
@@ -295,79 +213,43 @@ pub fn layer_norm_inplace(x: &mut [f32], d: usize, w: &[f32], b: &[f32]) {
     assert!(w.len() == d && b.len() == d);
     let inv_d = 1.0 / d as f32;
     #[cfg(target_arch = "aarch64")]
-    #[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block)] // one intrinsic sequence, one SAFETY
-    // SAFETY: NEON is mandatory on aarch64; every row has length d == w.len() == b.len().
-    unsafe {
+    #[allow(unsafe_code)]
+    {
         use core::arch::aarch64::*;
-        let d16 = d / 16 * 16;
-        let wp = w.as_ptr();
-        let bp = b.as_ptr();
-        for r in x.chunks_exact_mut(d) {
-            let rp = r.as_mut_ptr();
-            let mut s0 = vdupq_n_f32(0.0);
-            let mut s1 = s0;
-            let mut s2 = s0;
-            let mut s3 = s0;
-            let mut p = rp as *const f32;
-            let end16 = p.add(d16);
-            while p < end16 {
-                s0 = vaddq_f32(s0, vld1q_f32(p));
-                s1 = vaddq_f32(s1, vld1q_f32(p.add(4)));
-                s2 = vaddq_f32(s2, vld1q_f32(p.add(8)));
-                s3 = vaddq_f32(s3, vld1q_f32(p.add(12)));
-                p = p.add(16);
-            }
-            let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
-            for &v in &r[d16..] {
-                sum += v;
-            }
-            let mean = sum * inv_d;
-            let v_mean = vdupq_n_f32(mean);
-            let mut q0 = vdupq_n_f32(0.0);
-            let mut q1 = q0;
-            let mut q2 = q0;
-            let mut q3 = q0;
-            p = rp as *const f32;
-            while p < end16 {
-                let a0 = vsubq_f32(vld1q_f32(p), v_mean);
-                let a1 = vsubq_f32(vld1q_f32(p.add(4)), v_mean);
-                let a2 = vsubq_f32(vld1q_f32(p.add(8)), v_mean);
-                let a3 = vsubq_f32(vld1q_f32(p.add(12)), v_mean);
-                q0 = vfmaq_f32(q0, a0, a0);
-                q1 = vfmaq_f32(q1, a1, a1);
-                q2 = vfmaq_f32(q2, a2, a2);
-                q3 = vfmaq_f32(q3, a3, a3);
-                p = p.add(16);
-            }
-            let mut var = vaddvq_f32(vaddq_f32(vaddq_f32(q0, q1), vaddq_f32(q2, q3)));
-            for &v in &r[d16..] {
-                let t = v - mean;
-                var += t * t;
-            }
-            let inv = 1.0 / (var * inv_d + 1e-5).sqrt();
-            let v_inv = vdupq_n_f32(inv);
-            let mut mp = rp;
-            let mut wq = wp;
-            let mut bq = bp;
-            let end_m = rp.add(d16);
-            while mp < end_m {
-                let a0 = vmulq_f32(vsubq_f32(vld1q_f32(mp), v_mean), v_inv);
-                let a1 = vmulq_f32(vsubq_f32(vld1q_f32(mp.add(4)), v_mean), v_inv);
-                let a2 = vmulq_f32(vsubq_f32(vld1q_f32(mp.add(8)), v_mean), v_inv);
-                let a3 = vmulq_f32(vsubq_f32(vld1q_f32(mp.add(12)), v_mean), v_inv);
-                vst1q_f32(mp, vfmaq_f32(vld1q_f32(bq), a0, vld1q_f32(wq)));
-                vst1q_f32(mp.add(4), vfmaq_f32(vld1q_f32(bq.add(4)), a1, vld1q_f32(wq.add(4))));
-                vst1q_f32(mp.add(8), vfmaq_f32(vld1q_f32(bq.add(8)), a2, vld1q_f32(wq.add(8))));
-                vst1q_f32(mp.add(12), vfmaq_f32(vld1q_f32(bq.add(12)), a3, vld1q_f32(wq.add(12))));
-                mp = mp.add(16);
-                wq = wq.add(16);
-                bq = bq.add(16);
-            }
-            for ((v, &wv), &bv) in r[d16..].iter_mut().zip(&w[d16..]).zip(&b[d16..]) {
-                *v = (*v - mean) * inv * wv + bv;
+        use core::array::from_fn;
+        use neon::{V, all, load, store, sum};
+        #[target_feature(enable = "neon")]
+        fn run(x: &mut [f32], d: usize, w: &[f32], b: &[f32], inv_d: f32) {
+            let ((w, w_rest), (b, b_rest)) = (w.as_chunks::<16>(), b.as_chunks::<16>());
+            for r in x.chunks_exact_mut(d) {
+                let (blocks, rest) = r.as_chunks_mut::<16>();
+                let mut s: V = [all(0.0); 4];
+                for c in blocks.iter() {
+                    let v = load(c);
+                    s = from_fn(|i| vaddq_f32(s[i], v[i]));
+                }
+                let mean = rest.iter().fold(sum(s), |s, v| s + v) * inv_d;
+                let mut q: V = [all(0.0); 4];
+                for c in blocks.iter() {
+                    let v = load(c);
+                    q = from_fn(|i| {
+                        let a = vsubq_f32(v[i], all(mean));
+                        vfmaq_f32(q[i], a, a)
+                    });
+                }
+                let var = rest.iter().fold(sum(q), |s, v| s + (v - mean) * (v - mean));
+                let inv = 1.0 / (var * inv_d + 1e-5).sqrt();
+                for ((c, w), b) in blocks.iter_mut().zip(w).zip(b) {
+                    let (v, w, b) = (load(c), load(w), load(b));
+                    store(c, &from_fn(|i| vfmaq_f32(b[i], vmulq_f32(vsubq_f32(v[i], all(mean)), all(inv)), w[i])));
+                }
+                for ((v, w), b) in rest.iter_mut().zip(w_rest).zip(b_rest) {
+                    *v = (*v - mean) * inv * w + b;
+                }
             }
         }
-        return;
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { run(x, d, w, b, inv_d) }
     }
     #[cfg(not(target_arch = "aarch64"))]
     for r in x.chunks_exact_mut(d) {

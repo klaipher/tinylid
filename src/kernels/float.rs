@@ -137,7 +137,7 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
 /// ARMv7 NEON version: R x 16 accumulators in q registers (R <= 2: 8 accumulators + 4 panel vectors + 2 broadcasts = 14 of 16 q registers).
 #[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux")))]
 #[inline(always)]
-#[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block)] // one intrinsic sequence, one SAFETY
+#[allow(unsafe_code)]
 fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
     const { assert!(NR == 16 && (R == 1 || R == 2)) };
     assert!(a.len() >= R * k && panel.len() >= k * NR);
@@ -145,9 +145,12 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
         *out = [*init; R];
         return;
     }
-    // SAFETY: ARMv7 NEON is enabled; pointers stay inside the asserted slices (k steps of 16 floats in panel, k floats per row in a).
-    unsafe {
-        if R == 2 {
+    // what the loops below read
+    let (row, panel) = (|r: usize| &a[r * k..][..k], &panel[..k * NR]);
+    if R == 2 {
+        // SAFETY: ARMv7 NEON is enabled; k > 0 rounds read the rows and the panel to their ends, `init` is read and
+        // the rows of `out` are written whole, and every register it touches is named.
+        unsafe {
             core::arch::asm!(
                 "vld1.32 {{d0, d1, d2, d3}}, [{ip}]!",
                 "vld1.32 {{d4, d5, d6, d7}}, [{ip}]",
@@ -176,8 +179,8 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
                 "vst1.32 {{d12, d13, d14, d15}}, [{op1}]",
                 ip = inout(reg) init.as_ptr() => _,
                 bp = inout(reg) panel.as_ptr() => _,
-                ap0 = inout(reg) a.as_ptr() => _,
-                ap1 = inout(reg) a.as_ptr().add(k) => _,
+                ap0 = inout(reg) row(0).as_ptr() => _,
+                ap1 = inout(reg) row(1).as_ptr() => _,
                 op0 = inout(reg) out[0].as_mut_ptr() => _,
                 op1 = inout(reg) out[1].as_mut_ptr() => _,
                 rem = inout(reg) k => _,
@@ -187,7 +190,11 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
                 out("q12") _, out("q13") _,
                 options(nostack),
             );
-        } else {
+        }
+    } else {
+        // SAFETY: ARMv7 NEON is enabled; k > 0 rounds read the rows and the panel to their ends, `init` is read and
+        // the rows of `out` are written whole, and every register it touches is named.
+        unsafe {
             core::arch::asm!(
                 "vld1.32 {{d0, d1, d2, d3}}, [{ip}]!",
                 "vld1.32 {{d4, d5, d6, d7}}, [{ip}]",
@@ -205,7 +212,7 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
                 "vst1.32 {{d4, d5, d6, d7}}, [{op0}]",
                 ip = inout(reg) init.as_ptr() => _,
                 bp = inout(reg) panel.as_ptr() => _,
-                ap0 = inout(reg) a.as_ptr() => _,
+                ap0 = inout(reg) row(0).as_ptr() => _,
                 op0 = inout(reg) out[0].as_mut_ptr() => _,
                 rem = inout(reg) k => _,
                 out("q0") _, out("q1") _, out("q2") _, out("q3") _,
@@ -220,33 +227,31 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
 /// NEON version: R x 16 accumulators in q registers, fused multiply-add (fmla by element).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-#[allow(unsafe_code, clippy::multiple_unsafe_ops_per_block)] // one intrinsic sequence, one SAFETY
+#[allow(unsafe_code)]
 fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
-    use core::arch::aarch64::{float32x4_t, vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_f32};
-    const { assert!(NR == 16) };
-    assert!(a.len() >= R * k && panel.len() >= k * NR);
-    // SAFETY: NEON is mandatory on aarch64; every load/store stays inside the slices checked above
-    // (row r reads a[r*k + p], p < k; panel reads panel[p*16 .. p*16+16], p < k).
-    unsafe {
-        let ip = init.as_ptr();
-        let start: [float32x4_t; 4] = [vld1q_f32(ip), vld1q_f32(ip.add(4)), vld1q_f32(ip.add(8)), vld1q_f32(ip.add(12))];
-        let mut acc = [start; R];
-        let (ap, bp) = (a.as_ptr(), panel.as_ptr());
+    use super::reg::{f32x16, put_f32x16};
+    use super::view::Table;
+    use core::arch::aarch64::{vdupq_n_f32, vfmaq_f32};
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn run<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
+        let a = Table::<f32, 1>::new(a, R, k, 1, k).rows::<R>(0, 1, k).group(0);
+        let panel = &panel.as_chunks::<NR>().0[..k];
+        let mut acc = [f32x16(init); R];
         for p in 0..k {
-            let b = bp.add(p * NR);
-            let (b0, b1, b2, b3) = (vld1q_f32(b), vld1q_f32(b.add(4)), vld1q_f32(b.add(8)), vld1q_f32(b.add(12)));
+            let b = f32x16(&panel[p]);
             for (r, acc) in acc.iter_mut().enumerate() {
-                let x = vdupq_n_f32(*ap.add(r * k + p));
-                acc[0] = vfmaq_f32(acc[0], b0, x);
-                acc[1] = vfmaq_f32(acc[1], b1, x);
-                acc[2] = vfmaq_f32(acc[2], b2, x);
-                acc[3] = vfmaq_f32(acc[3], b3, x);
+                let x = vdupq_n_f32(a.at(r, p)[0]);
+                acc[0] = vfmaq_f32(acc[0], b[0], x);
+                acc[1] = vfmaq_f32(acc[1], b[1], x);
+                acc[2] = vfmaq_f32(acc[2], b[2], x);
+                acc[3] = vfmaq_f32(acc[3], b[3], x);
             }
         }
         for (o, acc) in out.iter_mut().zip(&acc) {
-            for (j, v) in acc.iter().enumerate() {
-                vst1q_f32(o.as_mut_ptr().add(4 * j), *v);
-            }
+            put_f32x16(o, acc);
         }
     }
+    // SAFETY: NEON is mandatory on aarch64.
+    unsafe { run(a, k, panel, init, out) }
 }

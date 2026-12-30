@@ -20,6 +20,10 @@ mod integer;
 mod neon;
 #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 mod par;
+#[cfg(target_arch = "aarch64")]
+mod reg;
+#[cfg(all(target_arch = "aarch64", not(all(feature = "accelerate", target_vendor = "apple"))))]
+mod view;
 #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 pub use {float::{Packed, gemm}, int4::{Int4, Scratch, attend}};
 

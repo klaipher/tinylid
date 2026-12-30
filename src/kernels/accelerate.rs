@@ -76,8 +76,10 @@ fn product(a: &[f32], stride_a: usize, m: usize, b: Right, n: usize, k: usize, b
     let block = (MAX_WORK / (n * k)).max(1);
     for i in (0..m).step_by(block) {
         let rows = block.min(m - i);
-        // SAFETY: the matrices are as large as asserted (rows i.. are among the m); cblas reads m x k values of a and
-        // n x k of b and writes m x n of out, rows their strides apart, and every dimension is at least 1.
+        // these rows to the ends of the matrices: at least as much as asserted, less the i rows before them
+        let (a, out) = (&a[i * stride_a..], &mut out[i * stride_out..]);
+        // SAFETY: the matrices are as large as asserted; cblas reads m x k values of a and n x k of b and writes m x n
+        // of out, rows their strides apart, and every dimension is at least 1.
         unsafe {
             cblas_sgemm(
                 ROW_MAJOR,
@@ -87,12 +89,12 @@ fn product(a: &[f32], stride_a: usize, m: usize, b: Right, n: usize, k: usize, b
                 dim(n),
                 dim(k),
                 1.0,
-                a.as_ptr().add(i * stride_a),
+                a.as_ptr(),
                 dim(stride_a),
                 b.data.as_ptr(),
                 dim(b.stride),
                 beta,
-                out.as_mut_ptr().add(i * stride_out),
+                out.as_mut_ptr(),
                 dim(stride_out),
             );
         }
@@ -204,24 +206,26 @@ impl Int4 {
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn widen_step(w: &[u8; 16], s: &[f32; W], out: &mut [f32; W]) {
+    use super::reg::{f32x4, put_f32x4, u8x16};
     use core::arch::aarch64::*;
     // The high byte of -8..=7 as f16 (the low one is 0), by nibble
     const F16: [u8; 16] = [0, 0x3c, 0x40, 0x42, 0x44, 0x45, 0x46, 0x47, 0xc8, 0xc7, 0xc6, 0xc5, 0xc4, 0xc2, 0xc0, 0xbc];
-    // SAFETY: NEON is mandatory on aarch64 (fcvtl from f16 belongs to it); the arrays hold what is read and written.
-    unsafe {
-        let (t, v) = (vld1q_u8(F16.as_ptr()), vld1q_u8(w.as_ptr()));
-        let (mut s, mut o) = (s.as_ptr(), out.as_mut_ptr());
-        for x in [vandq_u8(v, vdupq_n_u8(15)), vshrq_n_u8::<4>(v)] {
-            let x = vqtbl1q_u8(t, x);
-            for x in [vshll_n_u8::<8>(vget_low_u8(x)), vshll_high_n_u8::<8>(x)] {
-                let (a, b): (float32x4_t, float32x4_t);
-                core::arch::asm!("fcvtl {a:v}.4s, {x:v}.4h", "fcvtl2 {b:v}.4s, {x:v}.8h", a = out(vreg) a, b = out(vreg) b, x = in(vreg) x, options(pure, nomem, nostack));
-                vst1q_f32(o, vmulq_f32(a, vld1q_f32(s)));
-                vst1q_f32(o.add(4), vmulq_f32(b, vld1q_f32(s.add(4))));
-                (s, o) = (s.add(8), o.add(8));
-            }
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn run(w: &[u8; 16], s: &[f32; W], out: &mut [f32; W]) {
+        let (t, v) = (u8x16(&F16), u8x16(w));
+        let (lo, hi) = (vqtbl1q_u8(t, vandq_u8(v, vdupq_n_u8(15))), vqtbl1q_u8(t, vshrq_n_u8::<4>(v)));
+        let x = [vshll_n_u8::<8>(vget_low_u8(lo)), vshll_high_n_u8::<8>(lo), vshll_n_u8::<8>(vget_low_u8(hi)), vshll_high_n_u8::<8>(hi)];
+        for ((x, s), out) in x.into_iter().zip(s.as_chunks::<4>().0.as_chunks::<2>().0).zip(out.as_chunks_mut::<4>().0.as_chunks_mut::<2>().0) {
+            let (a, b): (float32x4_t, float32x4_t);
+            // SAFETY: two NEON instructions (fcvtl from f16 belongs to it) on the registers named; no memory.
+            unsafe { core::arch::asm!("fcvtl {a:v}.4s, {x:v}.4h", "fcvtl2 {b:v}.4s, {x:v}.8h", a = out(vreg) a, b = out(vreg) b, x = in(vreg) x, options(pure, nomem, nostack)) }
+            put_f32x4(&mut out[0], vmulq_f32(a, f32x4(&s[0])));
+            put_f32x4(&mut out[1], vmulq_f32(b, f32x4(&s[1])));
         }
     }
+    // SAFETY: NEON is mandatory on aarch64.
+    unsafe { run(w, s, out) }
 }
 
 #[cfg(not(target_arch = "aarch64"))]

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::int4::Kernel;
-use super::neon::{absmax, panel, quantize16};
+use super::neon::{absmax, product, quantize16};
 use super::par;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -108,33 +108,16 @@ impl Int8 {
     }
 }
 
-const MB: usize = 32; // rows per cache block
+pub const MB: usize = 32; // rows per cache block
 
 /// out (m x n) = a (m x k) * W^T (+ bias).
 pub fn gemm<const B4: bool>(kernel: Kernel, a: &[f32], m: usize, w: Weights, bias: Option<&[f32]>) -> Vec<f32> {
-    let (n, k, ng) = (w.n, w.k, w.k / w.group);
+    let (n, k) = (w.n, w.k);
     assert!(a.len() >= m * k);
-    let bytes = k * if B4 { 4 } else { 8 };
     let mut out = vec![0.0; m * n];
     par::chunks_mut(&mut out, MB * n, m * n * k, |blk, out| {
-        let m = out.len() / n;
-        let x = Rows::new(&a[blk * MB * k..][..m * k], k, w.group, kernel);
-        for (jp, (w, s)) in w.w.chunks_exact(bytes).zip(w.s.chunks_exact(ng * 8)).enumerate() {
-            let j0 = jp * 8;
-            let cols = 8.min(n - j0);
-            let mut b = [0f32; 8];
-            if let Some(bias) = bias {
-                b[..cols].copy_from_slice(&bias[j0..j0 + cols]);
-            }
-            if cols == 8 && x.rows == m {
-                panel::<B4>(kernel, &x, w, s, &b, &mut out[j0..], n);
-            } else {
-                // a narrower panel, or a row that was added
-                let mut t = [0f32; MB * 8];
-                panel::<B4>(kernel, &x, w, s, &b, &mut t, 8);
-                out.chunks_exact_mut(n).zip(t.chunks_exact(8)).for_each(|(o, t)| o[j0..j0 + cols].copy_from_slice(&t[..cols]));
-            }
-        }
+        let x = Rows::new(&a[blk * MB * k..][..out.len() / n * k], k, w.group, kernel);
+        product::<B4>(kernel, &x, &w, bias, out);
     });
     out
 }

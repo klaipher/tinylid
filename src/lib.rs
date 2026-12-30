@@ -17,7 +17,7 @@
 
 #![cfg_attr(all(not(feature = "std"), not(test)), no_std)]
 #![deny(unsafe_code)]
-// What is unsafe says why, one operation at a time (the vector kernels excepted, `mod kernels`).
+// What is unsafe says why, one operation at a time.
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
 
 extern crate alloc;
