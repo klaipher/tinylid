@@ -27,12 +27,49 @@ pub struct Handle {
     names: Vec<Vec<u8>>, // NUL-terminated language codes
 }
 
+/// Whether `p` can be the start of `n` values: not null, aligned, and no longer than an array can be. What C can get
+/// wrong without the pointer being dangling, refused rather than undefined.
+fn array<T>(p: *const T, n: usize) -> bool {
+    !p.is_null() && p.is_aligned() && n <= isize::MAX as usize / core::mem::size_of::<T>().max(1)
+}
+
+/// The handle behind `h`, None for NULL.
+///
+/// # Safety
+/// `h` is NULL or came from `tinylid_load` and is not freed while the reference lives.
+unsafe fn handle<'a>(h: *const Handle) -> Option<&'a Handle> {
+    // SAFETY: the caller's contract.
+    unsafe { h.as_ref() }
+}
+
+/// The `n` values at `p`; None where `array` refuses.
+///
+/// # Safety
+/// A non-null, aligned `p` points to `n` initialized values that nothing writes while the reference lives.
+unsafe fn values<'a, T>(p: *const T, n: usize) -> Option<&'a [T]> {
+    // SAFETY: not null, aligned and in bounds of an array (`array`); readable by the caller's contract.
+    array(p, n).then(|| unsafe { core::slice::from_raw_parts(p, n) })
+}
+
+/// Copies `from` to the `from.len()` values at `p`; false where `array` refuses.
+///
+/// # Safety
+/// A non-null, aligned `p` has room for `from.len()` values that nothing else touches during the call.
+unsafe fn give(p: *mut f32, from: &[f32]) -> bool {
+    if !array(p, from.len()) {
+        return false;
+    }
+    // SAFETY: not null and aligned (`array`), room for them by the caller's contract.
+    unsafe { core::slice::from_raw_parts_mut(p, from.len()) }.copy_from_slice(from);
+    true
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_load(data: *const u8, len: usize) -> *mut Handle {
-    if data.is_null() {
+    // SAFETY: `data` is NULL or points to `len` bytes, read during this call only (tinylid.h).
+    let Some(bytes) = (unsafe { values(data, len) }) else {
         return core::ptr::null_mut();
-    }
-    let bytes = unsafe { core::slice::from_raw_parts(data, len) };
+    };
     match Model::from_bytes(bytes) {
         Ok(model) => {
             let names = model.languages().iter().map(|l| l.bytes().chain([0]).collect()).collect();
@@ -45,18 +82,21 @@ pub unsafe extern "C" fn tinylid_load(data: *const u8, len: usize) -> *mut Handl
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_free(h: *mut Handle) {
     if !h.is_null() {
+        // SAFETY: `h` came from `tinylid_load` (Box::into_raw) and the host frees it once (tinylid.h).
         drop(unsafe { Box::from_raw(h) });
     }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_num_languages(h: *const Handle) -> u32 {
-    unsafe { h.as_ref() }.map_or(0, |h| h.names.len() as u32)
+    // SAFETY: NULL or a live handle (tinylid.h).
+    unsafe { handle(h) }.map_or(0, |h| h.names.len() as u32)
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_language(h: *const Handle, i: u32) -> *const u8 {
-    unsafe { h.as_ref() }.and_then(|h| h.names.get(i as usize)).map_or(core::ptr::null(), |n| n.as_ptr())
+    // SAFETY: NULL or a live handle (tinylid.h).
+    unsafe { handle(h) }.and_then(|h| h.names.get(i as usize)).map_or(core::ptr::null(), |n| n.as_ptr())
 }
 
 #[unsafe(no_mangle)]
@@ -68,15 +108,18 @@ pub unsafe extern "C" fn tinylid_predict(
     exact: i32,
     probs_out: *mut f32,
 ) -> i32 {
-    let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
-    if audio.is_null() || probs_out.is_null() || !(sample_rate == crate::SAMPLE_RATE || crate::RATES.contains(&sample_rate)) {
+    // SAFETY: NULL or a live handle (tinylid.h).
+    let Some(h) = (unsafe { handle(h) }) else { return -1 };
+    if !array(probs_out, h.names.len()) || !(sample_rate == crate::SAMPLE_RATE || crate::RATES.contains(&sample_rate)) {
         return -1;
     }
-    let audio = unsafe { core::slice::from_raw_parts(audio, n) };
+    // SAFETY: NULL or `n` floats, read during this call only (tinylid.h).
+    let Some(audio) = (unsafe { values(audio, n) }) else { return -1 };
     let mode = if exact != 0 { Mode::Exact } else { Mode::Fast };
     let probs = h.model.predict_resampled(audio, sample_rate, mode);
-    unsafe { core::slice::from_raw_parts_mut(probs_out, probs.len()) }.copy_from_slice(&probs);
-    0
+    // SAFETY: room for `tinylid_num_languages` floats (tinylid.h), as many as `probs` has; `audio` is not read again,
+    // so the host may have passed the same buffer.
+    if unsafe { give(probs_out, &probs) } { 0 } else { -1 }
 }
 
 /// The host's classifier for `tinylid_predict_with`: 0 when it wrote the probabilities, else tinylid classifies.
@@ -97,6 +140,8 @@ struct CHost {
 
 impl crate::HostClassifier for CHost {
     fn classify(&mut self, mel: &[f32], frames: usize, n_mels: usize, valid: usize, probs: &mut [f32]) -> bool {
+        // SAFETY: the host's function with its own `ctx`, `frames` x `n_mels` floats of `mel` and `probs.len()` floats
+        // of room, both only for this call (tinylid.h).
         unsafe { (self.classify)(self.ctx, mel.as_ptr(), frames, n_mels, valid, probs.as_mut_ptr(), probs.len()) == 0 }
     }
 }
@@ -114,11 +159,13 @@ pub unsafe extern "C" fn tinylid_predict_with(
     ctx: *mut core::ffi::c_void,
     probs_out: *mut f32,
 ) -> i32 {
-    let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
-    if audio.is_null() || probs_out.is_null() || !(sample_rate == crate::SAMPLE_RATE || crate::RATES.contains(&sample_rate)) {
+    // SAFETY: NULL or a live handle (tinylid.h).
+    let Some(h) = (unsafe { handle(h) }) else { return -1 };
+    if !array(probs_out, h.names.len()) || !(sample_rate == crate::SAMPLE_RATE || crate::RATES.contains(&sample_rate)) {
         return -1;
     }
-    let audio = unsafe { core::slice::from_raw_parts(audio, n) };
+    // SAFETY: NULL or `n` floats, read during this call only (tinylid.h).
+    let Some(audio) = (unsafe { values(audio, n) }) else { return -1 };
     let mode = if exact != 0 { Mode::Exact } else { Mode::Fast };
     let probs = match classify {
         Some(classify) => {
@@ -127,8 +174,9 @@ pub unsafe extern "C" fn tinylid_predict_with(
         }
         None => h.model.predict_resampled(audio, sample_rate, mode),
     };
-    unsafe { core::slice::from_raw_parts_mut(probs_out, probs.len()) }.copy_from_slice(&probs);
-    0
+    // SAFETY: room for `tinylid_num_languages` floats (tinylid.h), as many as `probs` has; `audio` is not read again,
+    // so the host may have passed the same buffer.
+    if unsafe { give(probs_out, &probs) } { 0 } else { -1 }
 }
 
 /// `probs` (num_languages values from tinylid_predict) limited to the comma-separated codes in `langs`, as
@@ -136,35 +184,42 @@ pub unsafe extern "C" fn tinylid_predict_with(
 /// (else to `other`). `out` holds num_languages values; `out` may equal `probs`. NULL or empty `langs`: a copy.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_restrict(h: *const Handle, probs: *const f32, langs: *const core::ffi::c_char, out: *mut f32) -> i32 {
-    let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
-    if probs.is_null() || out.is_null() {
+    // SAFETY: NULL or a live handle (tinylid.h).
+    let Some(h) = (unsafe { handle(h) }) else { return -1 };
+    let n = h.names.len();
+    if !array(out, n) {
         return -1;
     }
-    let n = h.names.len();
-    let p = unsafe { core::slice::from_raw_parts(probs, n) }.to_vec();
-    let list = if langs.is_null() { "" } else { unsafe { core::ffi::CStr::from_ptr(langs) }.to_str().unwrap_or("") };
+    // SAFETY: NULL or `n` floats (tinylid.h); copied at once, because `out` may be the same buffer.
+    let Some(p) = (unsafe { values(probs, n) }) else { return -1 };
+    let p = p.to_vec();
+    let list = if langs.is_null() {
+        ""
+    } else {
+        // SAFETY: a NUL-terminated string, read during this call only (tinylid.h).
+        unsafe { core::ffi::CStr::from_ptr(langs) }.to_str().unwrap_or("")
+    };
     let allowed: Vec<&str> = list.split(',').map(str::trim).filter(|c| !c.is_empty()).collect();
     let r = h.model.restrict(&p, &allowed);
-    unsafe { core::slice::from_raw_parts_mut(out, n) }.copy_from_slice(&r[..n]);
-    0
+    // SAFETY: room for `n` floats (tinylid.h); `restrict` gives one per language.
+    if unsafe { give(out, &r) } { 0 } else { -1 }
 }
 
 /// Whisper log-mel (80 x 3000, channel-major) of the first 30 s, for running Ear-style models. A model with another
 /// number of mel bins is refused: the header promises the host exactly 80 * 3000 floats.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_log_mel(h: *const Handle, audio: *const f32, n: usize, sample_rate: u32, out: *mut f32) -> i32 {
-    let Some(h) = (unsafe { h.as_ref() }) else { return -1 };
-    if audio.is_null() || out.is_null() || !(sample_rate == crate::SAMPLE_RATE || crate::RATES.contains(&sample_rate)) {
+    // SAFETY: NULL or a live handle (tinylid.h).
+    let Some(h) = (unsafe { handle(h) }) else { return -1 };
+    if h.model.n_mels != 80 || !array(out, 80 * 3000) || !(sample_rate == crate::SAMPLE_RATE || crate::RATES.contains(&sample_rate)) {
         return -1;
     }
-    if h.model.n_mels != 80 {
-        return -1;
-    }
-    let audio = unsafe { core::slice::from_raw_parts(audio, n) };
+    // SAFETY: NULL or `n` floats, read during this call only (tinylid.h).
+    let Some(audio) = (unsafe { values(audio, n) }) else { return -1 };
     let audio = crate::resample(crate::first_30s(audio, sample_rate), sample_rate, crate::SAMPLE_RATE);
     let mel = h.model.log_mel_30s(&audio);
-    unsafe { core::slice::from_raw_parts_mut(out, mel.len()) }.copy_from_slice(&mel);
-    0
+    // SAFETY: room for 80 * 3000 floats (tinylid.h); `mel` has `n_mels` (80) x 3000.
+    if unsafe { give(out, &mel) } { 0 } else { -1 }
 }
 
 /// 16-byte aligned, so a JS host can place f32 audio in wasm memory. NULL if `len` is too large.
@@ -173,6 +228,7 @@ pub unsafe extern "C" fn tinylid_log_mel(h: *const Handle, audio: *const f32, n:
 #[unsafe(no_mangle)]
 pub extern "C" fn tinylid_alloc(len: usize) -> *mut u8 {
     match layout(len) {
+        // SAFETY: `layout` has a size of at least 1.
         Some(l) => unsafe { alloc::alloc::alloc(l) },
         None => core::ptr::null_mut(),
     }
@@ -182,6 +238,7 @@ pub extern "C" fn tinylid_alloc(len: usize) -> *mut u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinylid_dealloc(p: *mut u8, len: usize) {
     if let (false, Some(l)) = (p.is_null(), layout(len)) {
+        // SAFETY: `p` came from `tinylid_alloc(len)`, which used this layout.
         unsafe { alloc::alloc::dealloc(p, l) };
     }
 }
@@ -189,4 +246,20 @@ pub unsafe extern "C" fn tinylid_dealloc(p: *mut u8, len: usize) {
 #[cfg(target_arch = "wasm32")]
 fn layout(len: usize) -> Option<core::alloc::Layout> {
     core::alloc::Layout::from_size_align(len.max(1), 16).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What C can pass that is not an array: refused, nothing read or written.
+    #[test]
+    fn bad_arrays_are_refused() {
+        let floats = [0f32; 2];
+        let p = floats.as_ptr();
+        assert!(array(p, 2));
+        assert!(!array(core::ptr::null::<f32>(), 0));
+        assert!(!array(p.cast::<u8>().wrapping_add(1).cast::<f32>(), 1));
+        assert!(!array(p, usize::MAX / 2));
+    }
 }
