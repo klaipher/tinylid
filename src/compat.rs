@@ -11,6 +11,7 @@ pub(crate) use libm_shim::{F32Ext, F64Ext};
 mod libm_shim {
     #![allow(unsafe_code, dead_code)] // not every target needs every function
 
+    // SAFETY: libm's functions under their own C signatures.
     unsafe extern "C" {
         fn sqrtf(x: f32) -> f32;
         fn floorf(x: f32) -> f32;
@@ -30,10 +31,12 @@ mod libm_shim {
     impl F32Ext for f32 {
         #[inline]
         fn sqrt(self) -> Self {
+            // SAFETY: a libm function of one number: any value, no memory.
             unsafe { sqrtf(self) }
         }
         #[inline]
         fn floor(self) -> Self {
+            // SAFETY: a libm function of one number: any value, no memory.
             unsafe { floorf(self) }
         }
     }
@@ -49,18 +52,23 @@ mod libm_shim {
 
     impl F64Ext for f64 {
         fn sin(self) -> Self {
+            // SAFETY: a libm function of one number: any value, no memory.
             unsafe { sin(self) }
         }
         fn cos(self) -> Self {
+            // SAFETY: a libm function of one number: any value, no memory.
             unsafe { cos(self) }
         }
         fn ln(self) -> Self {
+            // SAFETY: a libm function of one number: any value, no memory.
             unsafe { log(self) }
         }
         fn exp(self) -> Self {
+            // SAFETY: a libm function of one number: any value, no memory.
             unsafe { exp(self) }
         }
         fn ceil(self) -> Self {
+            // SAFETY: a libm function of one number: any value, no memory.
             unsafe { ceil(self) }
         }
     }
