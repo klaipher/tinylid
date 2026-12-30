@@ -102,6 +102,7 @@ struct Reader<'a> {
     pos: usize,
 }
 
+#[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], &'static str> {
         let end = self.pos.checked_add(n).filter(|&e| e <= self.buf.len()).ok_or("model file truncated")?;
@@ -133,10 +134,10 @@ impl<'a> Reader<'a> {
             0 => Ok(Tensor::F32(self.f32s(n)?)),
             1 => {
                 let group = self.u32()?;
-                if group == 0 || n % group != 0 || n % 2 != 0 {
+                if group == 0 || n.checked_rem(group) != Some(0) || n % 2 != 0 {
                     return Err("bad quantization group");
                 }
-                let scales = self.take(n / group * 2)?.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
+                let scales = self.take(n.checked_div(group).unwrap_or(0).saturating_mul(2))?.chunks_exact(2).map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]]))).collect();
                 Ok(Tensor::Int4(Codes { rows, cols, group, packed: self.take(n / 2)?, scales }))
             }
             _ => Err("unknown tensor kind"),
@@ -166,7 +167,7 @@ impl<'a> Reader<'a> {
         }
         let mut b = self.vec(d)?;
         b.iter_mut().for_each(|v| *v *= q_scale);
-        b.resize(2 * d, 0.0);
+        b.resize(d.saturating_mul(2), 0.0);
         let k = self.tensor(d, d)?;
         let v = self.tensor(d, d)?;
         b.extend(self.vec(d)?);
@@ -190,6 +191,7 @@ impl Tensor<'_> {
 
 /// Matrices of `cols` columns, one below the other, as a layer's weights: 4-bit if all are and the kernels can hold
 /// them so, else f32.
+#[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
 fn stack(tensors: Vec<Tensor>, cols: usize) -> Weight {
     let mut codes = Vec::new();
     let mut dense = Vec::new();
@@ -208,7 +210,7 @@ fn stack(tensors: Vec<Tensor>, cols: usize) -> Weight {
         }
         codes.into_iter().for_each(|c| dense.extend(Tensor::Int4(c).into_f32()));
     }
-    Weight::F32(Packed::from_rows(&dense, dense.len() / cols, cols))
+    Weight::F32(Packed::from_rows(&dense, dense.len().checked_div(cols).unwrap_or(0), cols))
 }
 
 fn f16_to_f32(h: u16) -> f32 {
@@ -234,6 +236,7 @@ fn f16_to_f32(h: u16) -> f32 {
 
 impl Model {
     /// Parse a model file produced by `export_rust.py`.
+    #[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
     pub fn from_bytes(buf: &[u8]) -> Result<Model, &'static str> {
         let mut r = Reader { buf, pos: 0 };
         if r.take(4)? != b"TLID" || r.u32()? != 1 {
@@ -241,7 +244,7 @@ impl Model {
         }
         let (n_mels, d, heads, n_layers, n_langs) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?, r.u32()?);
         // no empty layers: the kernels need at least one row and one column
-        if d == 0 || n_langs == 0 || heads == 0 || d % heads != 0 || d % 2 != 0 || n_layers > 64 || !(1..=1024).contains(&n_mels) || d > 8192 || n_langs > 4096 {
+        if d == 0 || n_langs == 0 || heads == 0 || d.checked_rem(heads) != Some(0) || d % 2 != 0 || n_layers > 64 || !(1..=1024).contains(&n_mels) || d > 8192 || n_langs > 4096 {
             return Err("bad model header");
         }
         let ffn = (0..n_layers).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
@@ -260,10 +263,10 @@ impl Model {
             sister_names.push(rest.split(',').filter(|c| !c.is_empty()).map(String::from).collect::<Vec<_>>());
         }
         let sisters = resolve_sisters(&langs, &sister_names);
-        let mel_filters = Packed::from_rows(&r.f32s(n_mels * N_BINS)?, n_mels, N_BINS); // n_mels <= 1024: no overflow
-        let conv1 = r.linear(d, n_mels * 3)?;
-        let conv2 = r.linear(d, d * 3)?;
-        let q_scale = 1.0 / ((d / heads) as f32).sqrt();
+        let mel_filters = Packed::from_rows(&r.f32s(n_mels.saturating_mul(N_BINS))?, n_mels, N_BINS); // n_mels <= 1024: no overflow
+        let conv1 = r.linear(d, n_mels.saturating_mul(3))?;
+        let conv2 = r.linear(d, d.saturating_mul(3))?;
+        let q_scale = 1.0 / (d.checked_div(heads).unwrap_or(0) as f32).sqrt();
         let mut layers = Vec::with_capacity(n_layers);
         for &f in &ffn {
             layers.push(Layer {
@@ -685,11 +688,11 @@ fn restrict_probs(langs: &[String], sisters: &[Vec<usize>], probs: &[f32], allow
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A model file with one layer and f32 tensors, or, with `int4`, empty 4-bit ones where a tensor has no values.
-    fn file(d: usize, ffn: usize, langs: usize, int4: bool) -> Vec<u8> {
+    pub(crate) fn file(d: usize, ffn: usize, langs: usize, int4: bool) -> Vec<u8> {
         let mut o = b"TLID".to_vec();
         let words = |o: &mut Vec<u8>, w: &[usize]| w.iter().for_each(|&v| o.extend((v as u32).to_le_bytes()));
         words(&mut o, &[1, 1, d, 1, 1, langs, ffn]);

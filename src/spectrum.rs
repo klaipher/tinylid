@@ -3,6 +3,8 @@
 //! An FFT, except with Accelerate: its matrix multiply does the plain DFT, folded by its symmetry, for less than half
 //! the FFT's cycles.
 
+#![forbid(unsafe_code)]
+
 use core::f64::consts::PI;
 
 #[cfg(not(feature = "std"))]

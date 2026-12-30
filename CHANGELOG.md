@@ -10,6 +10,9 @@ head commit when the app repositories pin them. Commits that change only these t
 
 ## Unreleased
 
+- 2026-12-30: `unsafe_code` is forbidden in the pure modules; integer arithmetic is denied in the reader of model
+  files, which now checks or saturates. Output slices of the C API come from one checked helper. New test of every
+  C entry point. Same output.
 - 2026-12-30: the C API refuses a pointer that is misaligned or a length no array can have, instead of building a slice
   from it (b9da84d). Every unsafe block says why it holds, one operation a block, under denied lints (0981775). Same output.
   The apps build with release overflow checks where the matrix multiply is Accelerate's (M4: same instructions, same

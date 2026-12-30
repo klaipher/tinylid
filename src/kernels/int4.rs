@@ -1,6 +1,8 @@
 //! 4-bit weights on the CPU's vector unit: multiplied as integers on aarch64 (activations quantized to int8 per row and
 //! group), widened to f32 elsewhere.
 
+#![forbid(unsafe_code)]
+
 use super::float::{NR, Packed, Panels, gemm};
 #[cfg(target_arch = "aarch64")]
 use super::integer::{self, Int8, Weights};

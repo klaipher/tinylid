@@ -51,16 +51,23 @@ unsafe fn values<'a, T>(p: *const T, n: usize) -> Option<&'a [T]> {
     array(p, n).then(|| unsafe { core::slice::from_raw_parts(p, n) })
 }
 
+/// `values` for memory the caller lets us write.
+///
+/// # Safety
+/// A non-null, aligned `p` has room for `n` values that nothing else touches while the reference lives.
+unsafe fn values_mut<'a, T>(p: *mut T, n: usize) -> Option<&'a mut [T]> {
+    // SAFETY: not null, aligned and in bounds of an array (`array`); writable by the caller's contract.
+    array(p, n).then(|| unsafe { core::slice::from_raw_parts_mut(p, n) })
+}
+
 /// Copies `from` to the `from.len()` values at `p`; false where `array` refuses.
 ///
 /// # Safety
 /// A non-null, aligned `p` has room for `from.len()` values that nothing else touches during the call.
 unsafe fn give(p: *mut f32, from: &[f32]) -> bool {
-    if !array(p, from.len()) {
-        return false;
-    }
-    // SAFETY: not null and aligned (`array`), room for them by the caller's contract.
-    unsafe { core::slice::from_raw_parts_mut(p, from.len()) }.copy_from_slice(from);
+    // SAFETY: room for them by the caller's contract.
+    let Some(out) = (unsafe { values_mut(p, from.len()) }) else { return false };
+    out.copy_from_slice(from);
     true
 }
 
@@ -261,5 +268,45 @@ mod tests {
         assert!(!array(core::ptr::null::<f32>(), 0));
         assert!(!array(p.cast::<u8>().wrapping_add(1).cast::<f32>(), 1));
         assert!(!array(p, usize::MAX / 2));
+    }
+
+    /// Every entry point as C calls it, with a small model and with what C can get wrong (Miri runs this).
+    #[test]
+    #[allow(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
+    fn the_c_interface() {
+        let file = crate::tests::file(4, 8, 3, false);
+        let none = core::ptr::null::<f32>();
+        unsafe {
+            assert!(tinylid_load(core::ptr::null(), 1).is_null());
+            assert!(tinylid_load(file.as_ptr(), 3).is_null());
+            assert!(tinylid_load(file.as_ptr(), usize::MAX).is_null());
+            let h = tinylid_load(file.as_ptr(), file.len());
+            assert!(!h.is_null());
+            assert_eq!(tinylid_num_languages(h), 3);
+            assert_eq!(tinylid_num_languages(core::ptr::null()), 0);
+            assert_eq!(*tinylid_language(h, 0), b'a');
+            assert!(tinylid_language(h, 3).is_null());
+            let audio = [0f32; 700];
+            let mut probs = [0f32; 3];
+            let out = probs.as_mut_ptr();
+            assert_eq!(tinylid_predict(h, audio.as_ptr(), audio.len(), 1, 0, out), -1); // no such rate
+            assert_eq!(tinylid_predict(h, none, 700, crate::SAMPLE_RATE, 0, out), -1);
+            assert_eq!(tinylid_predict(core::ptr::null(), audio.as_ptr(), 700, crate::SAMPLE_RATE, 0, out), -1);
+            assert_eq!(tinylid_predict_with(h, audio.as_ptr(), 700, crate::SAMPLE_RATE, 0, None, core::ptr::null_mut(), core::ptr::null_mut()), -1);
+            // a whole pass is too slow under Miri (30 s of features)
+            if cfg!(not(miri)) {
+                assert_eq!(tinylid_predict(h, audio.as_ptr(), audio.len(), crate::SAMPLE_RATE, 0, out), 0);
+                assert_eq!(tinylid_predict_with(h, audio.as_ptr(), audio.len(), crate::SAMPLE_RATE, 1, None, core::ptr::null_mut(), out), 0);
+            }
+            let given = [0.5f32, 0.25, 0.25];
+            let mut kept = [0f32; 3];
+            assert_eq!(tinylid_restrict(h, given.as_ptr(), c"a".as_ptr(), kept.as_mut_ptr()), 0);
+            assert_eq!(tinylid_restrict(h, given.as_ptr(), core::ptr::null(), kept.as_mut_ptr()), 0);
+            assert_eq!(tinylid_restrict(h, none, core::ptr::null(), kept.as_mut_ptr()), -1);
+            assert_eq!(tinylid_restrict(h, given.as_ptr(), core::ptr::null(), core::ptr::null_mut()), -1);
+            assert_eq!(tinylid_log_mel(h, audio.as_ptr(), 700, crate::SAMPLE_RATE, core::ptr::null_mut()), -1);
+            tinylid_free(h);
+            tinylid_free(core::ptr::null_mut());
+        }
     }
 }

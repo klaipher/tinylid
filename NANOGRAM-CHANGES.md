@@ -71,3 +71,9 @@ not 80, because the caller's buffer is sized for 80 * 3000 floats.
   Telegram for macOS 13.5.0's patch, taken as a commit.
 - Where: `include/tinylid.h`, `src/ffi.rs`, `src/lib.rs`.
 - Upstream: yes, as is. Sync: no patched copy in the app repositories; the apps pin this branch.
+
+### Lints on unsafe code and on the model reader (2026-12-30)
+- What: `forbid(unsafe_code)` in pure modules; arithmetic denied in the model reader; one checked helper for the C API's
+  output slices.
+- Where: `src/{lib,ffi,spectrum}.rs`, `src/kernels/`.
+- Upstream: yes, as is. Sync: keep the reader's arithmetic checked when merging.

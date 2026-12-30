@@ -1,5 +1,7 @@
 //! Products with integer weights on aarch64: a block of rows is quantized to int8, then goes through every panel.
 
+#![forbid(unsafe_code)]
+
 use super::int4::Kernel;
 use super::neon::{absmax, panel, quantize16};
 use super::par;

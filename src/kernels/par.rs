@@ -1,5 +1,7 @@
 //! Splitting a product over threads (the `threads` feature, std only). How it is split never changes a result.
 
+#![forbid(unsafe_code)]
+
 /// f(i, chunk i) for the chunks of `out` (`len` values each, the last one shorter): on this thread, or with `threads`
 /// and enough `work` (multiply-adds in all) on several, each taking a run of chunks.
 pub fn chunks_mut(out: &mut [f32], len: usize, work: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
